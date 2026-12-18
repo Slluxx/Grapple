@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>Grapple</AssemblyName>
+    <RootNamespace>Grapple</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <Version>1.0.0</Version>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Product>Grapple</Product>
+    <AssemblyTitle>Grapple</AssemblyTitle>
+    <Description>Run your JavaScript inside compiled desktop apps.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Runtime\page-runtime.js" LogicalName="Grapple.page-runtime.js" />
+    <EmbeddedResource Include="..\artifacts\Grapple.Hook.exe" LogicalName="Grapple.Hook.exe" />
+    <EmbeddedResource Include="..\artifacts\version.dll" LogicalName="Grapple.shim.version.dll" />
+    <EmbeddedResource Include="..\artifacts\dwmapi.dll" LogicalName="Grapple.shim.dwmapi.dll" />
+    <EmbeddedResource Include="..\artifacts\winmm.dll" LogicalName="Grapple.shim.winmm.dll" />
+  </ItemGroup>
+
+</Project>

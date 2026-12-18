@@ -1,0 +1,825 @@
+using System.Text.Json;
+using Grapple.Core;
+using Grapple.Model;
+using Grapple.Services;
+
+namespace Grapple.Injection;
+
+/// <summary>
+/// One session per running app. Attaches to the DevTools port opened by the
+/// launch hook or DLL shim, injects the user's bundle at document-start, and
+/// hot-reloads scripts while the app runs.
+/// </summary>
+public sealed class InjectionSession : IDisposable
+{
+    private static readonly HttpClient Http = new(new SocketsHttpHandler
+    {
+        UseProxy = false,
+        ConnectTimeout = TimeSpan.FromMilliseconds(300),
+        PooledConnectionIdleTimeout = TimeSpan.FromSeconds(2),
+    })
+    {
+        Timeout = TimeSpan.FromMilliseconds(300),
+    };
+    private sealed class PageSession
+    {
+        public string SessionId { get; init; } = "";
+        public string TargetId { get; init; } = "";
+        public string Url { get; set; } = "";
+        public bool DocumentStart { get; set; }
+        public int InjectCount { get; set; }
+        public string? MainFrameId { get; set; }
+        public string? ScriptId { get; set; }
+    }
+
+    private readonly Profile _profile;
+    private readonly Logger _log;
+    private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
+    private readonly CancellationTokenSource _cts = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, PageSession> _sessions = new(StringComparer.Ordinal);
+    private readonly object _gate = new();
+    private readonly SessionState _state = new();
+
+    private CdpClient? _cdp;
+    private string _browserWsUrl = "";
+    private string _bundle = "";
+    private FileSystemWatcher? _watcher;
+    private System.Threading.Timer? _reloadTimer;
+    private int _port;
+    private bool _stopping;
+    private bool _cleanupDone;
+    private DateTime _lastStateWrite = DateTime.MinValue;
+
+    public InjectionSession(Profile profile, int port)
+    {
+        _profile = profile;
+        _log = new Logger(Paths.LogPath(profile.Name));
+        _port = port;
+    }
+
+    private string GuardedBundle =>
+        "if (typeof window.grapple === 'undefined') {\n" + _bundle + "\n}";
+
+    private string GuardedBundleResult =>
+        GuardedBundle + "\ntypeof window.grapple !== 'undefined'";
+
+    /// <summary>
+    /// Attach to an app that was started by the launch hook or DLL shim. The
+    /// hook already picked the port; this process only injects and stays alive.
+    /// </summary>
+    public async Task RunAttachedAsync()
+    {
+        Directory.CreateDirectory(Paths.ProfileDir(_profile.Name));
+        _clock.Restart();
+
+        _bundle = Bundle.Build(_profile, out var scriptNames);
+        _state.Port = _port;
+        _state.StartedAt = DateTime.UtcNow.ToString("o");
+        _state.Scripts = scriptNames;
+        _state.Injecting = true;
+        if (_profile.Console) _log.Info("console logging is on");
+        WriteState(force: true);
+
+        try
+        {
+            await ConnectAsync();
+            StartWatching();
+
+            if (ProcessUtil.Pid(_profile.Exe) is { } pid)
+            {
+                _state.Pid = pid;
+                WriteState(force: true);
+            }
+
+            _log.Info($"host attached to pid {_state.Pid} (port {_port}, {scriptNames.Count} script(s))");
+            await MonitorAsync();
+        }
+        catch (OperationCanceledException)
+        {
+            // normal shutdown
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex.Message);
+            _state.Error = ex.Message;
+            WriteState(force: true);
+        }
+        finally
+        {
+            Cleanup();
+        }
+    }
+
+    /// <summary>Poll the DevTools endpoint aggressively so we attach before the first window exists.</summary>
+    private async Task ConnectAsync()
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(25);
+        var startedAt = DateTime.UtcNow;
+        var connected = false;
+
+        while (DateTime.UtcNow < deadline && !_cts.IsCancellationRequested)
+        {
+            // The Discord stub exits right after spawning the real app, so only
+            // give up when no process of this app is alive anymore.
+            if (DateTime.UtcNow > startedAt.AddSeconds(2) && !ProcessUtil.IsRunning(_profile.Exe))
+            {
+                throw new InvalidOperationException("The app exited before its DevTools port became ready.");
+            }
+
+            try
+            {
+                using var response = await Http.GetAsync($"http://127.0.0.1:{_port}/json/version", _cts.Token)
+                    .ConfigureAwait(false);
+                if (response.IsSuccessStatusCode)
+                {
+                    var text = await response.Content.ReadAsStringAsync(_cts.Token).ConfigureAwait(false);
+                    using var doc = JsonDocument.Parse(text);
+                    if (doc.RootElement.TryGetProperty("webSocketDebuggerUrl", out var ws) &&
+                        ws.GetString() is { Length: > 0 } url)
+                    {
+                        _browserWsUrl = url;
+                        if (doc.RootElement.TryGetProperty("Browser", out var browser))
+                            _state.Browser = browser.GetString();
+                        connected = true;
+                        _log.Info($"port ready at {_clock.ElapsedMilliseconds} ms");
+                        break;
+                    }
+                }
+            }
+            catch
+            {
+                // port not up yet
+            }
+
+            await Task.Delay(4, _cts.Token).ConfigureAwait(false);
+        }
+
+        if (!connected) throw new InvalidOperationException("The app never opened its DevTools endpoint.");
+
+        await ConnectClientAsync().ConfigureAwait(false);
+        _log.Info($"connected to {_state.Browser ?? "DevTools"} at {_clock.ElapsedMilliseconds} ms");
+    }
+
+    private async Task ConnectClientAsync()
+    {
+        var client = await CdpClient.ConnectAsync(_browserWsUrl, _cts.Token).ConfigureAwait(false);
+        client.EventReceived += OnEventAsync;
+        client.Closed += OnClosed;
+        _cdp = client;
+
+        await client.SendAsync("Target.setDiscoverTargets", new { discover = true }, null, _cts.Token);
+        await client.SendAsync("Target.setAutoAttach",
+            new { autoAttach = true, waitForDebuggerOnStart = true, flatten = true }, null, _cts.Token);
+        _log.Info($"auto-attach armed at {_clock.ElapsedMilliseconds} ms");
+    }
+
+    private void OnClosed()
+    {
+        if (_stopping || _cts.IsCancellationRequested) return;
+        _ = Task.Run(ReconnectLoopAsync);
+    }
+
+    private async Task ReconnectLoopAsync()
+    {
+        for (var attempt = 0; attempt < 40 && !_cts.IsCancellationRequested; attempt++)
+        {
+            await Task.Delay(500, _cts.Token).ConfigureAwait(false);
+            if (!ProcessUtil.IsRunning(_profile.Exe)) return;
+
+            try
+            {
+                var version = Ports.Version(_port);
+                if (version is { } v && v.TryGetProperty("webSocketDebuggerUrl", out var ws) &&
+                    ws.GetString() is { Length: > 0 } url)
+                {
+                    _browserWsUrl = url;
+                }
+
+                await ConnectClientAsync().ConfigureAwait(false);
+                _log.Info("reconnected");
+                return;
+            }
+            catch
+            {
+                // keep trying
+            }
+        }
+    }
+
+    private async Task MonitorAsync()
+    {
+        while (!_cts.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(1000, _cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            try
+            {
+                if (!ProcessUtil.IsRunning(_profile.Exe)) return;
+            }
+            catch
+            {
+                // ignore, try again next tick
+            }
+
+            await ReconcilePagesAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// A page can be attached in the middle of a navigation before Chromium
+    /// starts delivering events for its new document. Check once per second and
+    /// inject into any page that still has no runtime.
+    /// </summary>
+    private async Task ReconcilePagesAsync()
+    {
+        var cdp = _cdp;
+        if (cdp is null || cdp.IsClosed) return;
+
+        foreach (var session in _sessions.Values)
+        {
+            if (_cts.IsCancellationRequested) return;
+
+            try
+            {
+                var result = await cdp.SendAsync("Runtime.evaluate",
+                        new { expression = "typeof window.grapple", returnByValue = true },
+                        session.SessionId)
+                    .WaitAsync(TimeSpan.FromMilliseconds(750)).ConfigureAwait(false);
+
+                if (!result.TryGetProperty("result", out var value) ||
+                    !value.TryGetProperty("value", out var runtime) ||
+                    runtime.ValueKind != JsonValueKind.String ||
+                    !string.Equals(runtime.GetString(), "undefined", StringComparison.Ordinal))
+                    continue;
+
+                await RefreshDocumentStartAsync(session).ConfigureAwait(false);
+                await InjectCurrentDocumentAsync(session, contextId: null).ConfigureAwait(false);
+            }
+            catch
+            {
+                // the page may be navigating or closing; try again next tick
+            }
+        }
+    }
+
+    private async Task OnEventAsync(string method, JsonElement parameters, string? sessionId)
+    {
+        try
+        {
+            switch (method)
+            {
+                case "Target.attachedToTarget":
+                    await HandleAttachedAsync(parameters).ConfigureAwait(false);
+                    break;
+                case "Target.detachedFromTarget":
+                    HandleDetached(parameters);
+                    break;
+                case "Target.targetInfoChanged":
+                    HandleTargetInfoChanged(parameters);
+                    break;
+                case "Page.frameNavigated":
+                    await HandleNavigatedAsync(parameters, sessionId).ConfigureAwait(false);
+                    break;
+                case "Runtime.executionContextCreated":
+                    await HandleExecutionContextCreatedAsync(parameters, sessionId).ConfigureAwait(false);
+                    break;
+                case "Runtime.consoleAPICalled":
+                    if (_profile.Console) HandleConsole(parameters);
+                    break;
+                case "Runtime.exceptionThrown":
+                    if (_profile.Console) HandleException(parameters);
+                    break;
+                case "Runtime.bindingCalled":
+                    HandleBinding(parameters, sessionId);
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"{method} failed: {ex.Message}");
+        }
+    }
+
+    private async Task HandleAttachedAsync(JsonElement parameters)
+    {
+        if (!parameters.TryGetProperty("targetInfo", out var info)) return;
+        var type = info.TryGetProperty("type", out var typeElement) ? typeElement.GetString() : null;
+        var targetId = info.TryGetProperty("targetId", out var targetElement) ? targetElement.GetString() ?? "" : "";
+        var url = info.TryGetProperty("url", out var urlElement) ? urlElement.GetString() ?? "" : "";
+        var sid = parameters.TryGetProperty("sessionId", out var sidElement) ? sidElement.GetString() ?? "" : "";
+        var waiting = parameters.TryGetProperty("waitingForDebugger", out var waitingElement) &&
+                      waitingElement.ValueKind == JsonValueKind.True;
+
+        if (string.IsNullOrEmpty(sid)) return;
+
+        if (!string.Equals(type, "page", StringComparison.OrdinalIgnoreCase))
+        {
+            if (waiting) await ResumeAsync(sid).ConfigureAwait(false);
+            return;
+        }
+
+        if (_sessions.Values.Any(s => string.Equals(s.TargetId, targetId, StringComparison.Ordinal)))
+        {
+            if (waiting) await ResumeAsync(sid).ConfigureAwait(false);
+            return;
+        }
+
+        if (IsExcluded(url))
+        {
+            _log.Info($"skipped {ShortUrl(url)} (excluded by config)");
+            if (waiting) await ResumeAsync(sid).ConfigureAwait(false);
+            return;
+        }
+
+        var session = new PageSession
+        {
+            SessionId = sid,
+            TargetId = targetId,
+            Url = url,
+            DocumentStart = waiting,
+        };
+        _sessions[sid] = session;
+
+        var cdp = _cdp;
+        if (cdp is null) return;
+
+        var resumed = false;
+        try
+        {
+            // Register the document-start script before anything else. Some
+            // domains only acknowledge commands once a paused renderer is
+            // released, so resolution is handled separately from queueing.
+            var addScript = await cdp.SendQueuedAsync("Page.addScriptToEvaluateOnNewDocument",
+                new { source = GuardedBundle }, sid).ConfigureAwait(false);
+            var addBinding = await cdp.SendQueuedAsync("Runtime.addBinding",
+                new { name = "__grappleDevTools" }, sid).ConfigureAwait(false);
+            var runtimeEnable = await cdp.SendQueuedAsync("Runtime.enable", null, sid).ConfigureAwait(false);
+
+            if (waiting)
+            {
+                await ResumeAsync(sid).ConfigureAwait(false);
+                resumed = true;
+            }
+
+            var pageEnable = await cdp.SendQueuedAsync("Page.enable", null, sid).ConfigureAwait(false);
+
+            if (!waiting && _profile.ReloadOnAttach)
+            {
+                await cdp.SendAsync("Page.reload", new { ignoreCache = false }, sid).ConfigureAwait(false);
+            }
+            else
+            {
+                // Also evaluate in the current document: if the page was already
+                // navigating when it attached, the document-start script can miss
+                // the first document. The runtime is idempotent.
+                await cdp.SendAsync("Runtime.evaluate", new { expression = GuardedBundleResult }, sid).ConfigureAwait(false);
+            }
+
+            try
+            {
+                await Task.WhenAll(pageEnable, runtimeEnable, addScript, addBinding)
+                    .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // best effort: the commands were already queued in order
+            }
+
+            try
+            {
+                var added = await addScript.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                if (added.TryGetProperty("identifier", out var identifier))
+                    session.ScriptId = identifier.GetString();
+            }
+            catch
+            {
+                // the target may have navigated before the command was answered
+            }
+
+            try
+            {
+                var frameTree = await cdp.SendAsync("Page.getFrameTree", null, sid).ConfigureAwait(false);
+                if (frameTree.TryGetProperty("frameTree", out var tree) &&
+                    tree.TryGetProperty("frame", out var frame) &&
+                    frame.TryGetProperty("id", out var frameId))
+                    session.MainFrameId = frameId.GetString();
+            }
+            catch
+            {
+                // frame events will fill this in
+            }
+        }
+        catch (Exception ex)
+        {
+            // Attaching in the middle of a navigation is normal; the
+            // document-start script or the page reconciler handles it.
+            if (!ex.Message.Contains("navigated or closed", StringComparison.OrdinalIgnoreCase))
+                _log.Warn($"injection setup failed for {ShortUrl(url)}: {ex.Message}");
+        }
+        finally
+        {
+            if (waiting && !resumed) await ResumeAsync(sid).ConfigureAwait(false);
+        }
+
+        session.InjectCount++;
+        _log.Info($"injected {ShortUrl(url)} [{(waiting ? "document-start" : "live page")}] at {_clock.ElapsedMilliseconds} ms");
+        WriteState(force: true);
+    }
+
+    private void HandleDetached(JsonElement parameters)
+    {
+        if (!parameters.TryGetProperty("sessionId", out var sidElement)) return;
+        var sid = sidElement.GetString();
+        if (sid is null) return;
+        if (_sessions.TryRemove(sid, out _))
+        {
+            _log.Info("page closed");
+            WriteState(force: true);
+        }
+    }
+
+    private void HandleTargetInfoChanged(JsonElement parameters)
+    {
+        if (!parameters.TryGetProperty("targetInfo", out var info)) return;
+        var targetId = info.TryGetProperty("targetId", out var idElement) ? idElement.GetString() : null;
+        var url = info.TryGetProperty("url", out var urlElement) ? urlElement.GetString() ?? "" : "";
+        if (targetId is null) return;
+
+        foreach (var session in _sessions.Values.Where(s => s.TargetId == targetId))
+        {
+            session.Url = url;
+        }
+        WriteState();
+    }
+
+    private async Task HandleNavigatedAsync(JsonElement parameters, string? sessionId)
+    {
+        if (sessionId is null || !_sessions.TryGetValue(sessionId, out var session)) return;
+        if (!parameters.TryGetProperty("frame", out var frame)) return;
+
+        // Only top-level frames matter for the visible URL.
+        if (frame.TryGetProperty("parentId", out var parent) && parent.ValueKind == JsonValueKind.String) return;
+
+        if (frame.TryGetProperty("id", out var frameId) && frameId.GetString() is { Length: > 0 } id)
+            session.MainFrameId = id;
+
+        var url = frame.TryGetProperty("url", out var urlElement) ? urlElement.GetString() ?? "" : "";
+        var changed = !string.IsNullOrEmpty(url) && !string.Equals(url, session.Url, StringComparison.Ordinal);
+        if (!string.IsNullOrEmpty(url)) session.Url = url;
+        if (changed)
+        {
+            _log.Info($"navigated {ShortUrl(url)}");
+            WriteState();
+        }
+
+        // A target can be attached while its first navigation is already in
+        // flight, in which case the initial document-start registration is lost.
+        // Replace it on every top-level navigation and inject into the new
+        // execution context as soon as Chromium creates it.
+        await RefreshDocumentStartAsync(session).ConfigureAwait(false);
+    }
+
+    private async Task RefreshDocumentStartAsync(PageSession session)
+    {
+        var cdp = _cdp;
+        if (cdp is null || cdp.IsClosed) return;
+
+        try
+        {
+            if (!string.IsNullOrEmpty(session.ScriptId))
+            {
+                try
+                {
+                    await cdp.SendAsync("Page.removeScriptToEvaluateOnNewDocument",
+                            new { identifier = session.ScriptId }, session.SessionId)
+                        .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // the old registration may already be gone
+                }
+                session.ScriptId = null;
+            }
+
+            var added = await cdp.SendAsync("Page.addScriptToEvaluateOnNewDocument",
+                    new { source = GuardedBundle }, session.SessionId)
+                .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            if (added.TryGetProperty("identifier", out var identifier))
+                session.ScriptId = identifier.GetString();
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"could not refresh document-start script: {ex.Message}");
+        }
+    }
+
+    private async Task HandleExecutionContextCreatedAsync(JsonElement parameters, string? sessionId)
+    {
+        if (sessionId is null || !_sessions.TryGetValue(sessionId, out var session)) return;
+        if (!parameters.TryGetProperty("context", out var context)) return;
+        if (!context.TryGetProperty("auxData", out var aux)) return;
+
+        if (!aux.TryGetProperty("isDefault", out var isDefault) ||
+            isDefault.ValueKind != JsonValueKind.True)
+            return;
+
+        var frameId = aux.TryGetProperty("frameId", out var frameElement) ? frameElement.GetString() : null;
+        if (string.IsNullOrEmpty(frameId) || !string.Equals(frameId, session.MainFrameId, StringComparison.Ordinal))
+            return;
+
+        long? contextId = null;
+        if (context.TryGetProperty("id", out var idElement) && idElement.TryGetInt64(out var id))
+            contextId = id;
+
+        await InjectCurrentDocumentAsync(session, contextId).ConfigureAwait(false);
+    }
+
+    private async Task InjectCurrentDocumentAsync(PageSession session, long? contextId)
+    {
+        var cdp = _cdp;
+        if (cdp is null || cdp.IsClosed) return;
+
+        // Guard against double execution when the document-start script already
+        // ran. A contextId targets the exact new document, not the old one.
+        var expression = GuardedBundleResult;
+
+        for (var attempt = 0; attempt < 40; attempt++)
+        {
+            try
+            {
+                object args = contextId.HasValue
+                    ? new { expression, contextId = contextId.Value, returnByValue = true }
+                    : new { expression, returnByValue = true };
+
+                var result = await cdp.SendAsync("Runtime.evaluate", args, session.SessionId)
+                    .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+
+                if (result.TryGetProperty("result", out var value) &&
+                    value.TryGetProperty("value", out var injected) &&
+                    injected.ValueKind == JsonValueKind.True)
+                {
+                    session.InjectCount++;
+                    _log.Info($"injected {ShortUrl(session.Url)} [new document] at {_clock.ElapsedMilliseconds} ms");
+                    WriteState();
+                    return;
+                }
+            }
+            catch
+            {
+                // the new execution context may not be ready yet
+            }
+
+            await Task.Delay(50, _cts.Token).ConfigureAwait(false);
+        }
+
+        _log.Warn($"could not inject {ShortUrl(session.Url)} after navigation");
+    }
+
+    private void HandleConsole(JsonElement parameters)
+    {
+        if (!parameters.TryGetProperty("args", out var args) || args.ValueKind != JsonValueKind.Array) return;
+        var parts = new List<string>();
+        foreach (var arg in args.EnumerateArray())
+        {
+            if (arg.TryGetProperty("value", out var value))
+            {
+                parts.Add(value.ValueKind == JsonValueKind.String
+                    ? value.GetString() ?? ""
+                    : value.ToString());
+            }
+            else if (arg.TryGetProperty("description", out var description))
+            {
+                parts.Add(description.GetString() ?? "");
+            }
+        }
+
+        var text = string.Join(" ", parts).Trim();
+        if (text.Length == 0) return;
+
+        // Drop the "%c ..." CSS style noise Chrome apps love to print.
+        if (text.StartsWith("%c", StringComparison.Ordinal)) return;
+        if (text.Contains("background:", StringComparison.OrdinalIgnoreCase) &&
+            text.Contains("color:", StringComparison.OrdinalIgnoreCase) &&
+            !text.Contains(' ')) return;
+
+        _log.Info("page: " + text);
+    }
+
+    private void HandleException(JsonElement parameters)
+    {
+        if (!parameters.TryGetProperty("exceptionDetails", out var details)) return;
+        var text = details.TryGetProperty("text", out var t) ? t.GetString() : null;
+        var description = details.TryGetProperty("exception", out var ex) &&
+                          ex.TryGetProperty("description", out var d)
+            ? d.GetString()
+            : null;
+        _log.Warn("page error: " + (text ?? description ?? "unknown"));
+    }
+
+    private void HandleBinding(JsonElement parameters, string? sessionId)
+    {
+        var name = parameters.TryGetProperty("name", out var n) ? n.GetString() : null;
+        if (!string.Equals(name, "__grappleDevTools", StringComparison.Ordinal)) return;
+        if (sessionId is null || !_sessions.TryGetValue(sessionId, out var session)) return;
+        DevTools.Open(_profile, _port, session.TargetId);
+    }
+
+    private async Task ResumeAsync(string sessionId)
+    {
+        try
+        {
+            if (_cdp is { IsClosed: false })
+                await _cdp.SendAsync("Runtime.runIfWaitingForDebugger", null, sessionId)
+                    .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+        }
+        catch
+        {
+            // ignore
+        }
+    }
+
+    private void StartWatching()
+    {
+        var dir = _profile.ResolvedScriptsDir;
+        try
+        {
+            Directory.CreateDirectory(dir);
+            _watcher = new FileSystemWatcher(dir)
+            {
+                Filter = "*.*",
+                IncludeSubdirectories = false,
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
+            };
+            _watcher.Changed += OnScriptFileChanged;
+            _watcher.Created += OnScriptFileChanged;
+            _watcher.Deleted += OnScriptFileChanged;
+            _watcher.Renamed += OnScriptFileChanged;
+            _watcher.EnableRaisingEvents = true;
+            _log.Info($"watching {dir}");
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("hot reload unavailable: " + ex.Message);
+        }
+    }
+
+    private void OnScriptFileChanged(object sender, FileSystemEventArgs e)
+    {
+        if (e.Name is not null &&
+            !(e.Name.EndsWith(".js", StringComparison.OrdinalIgnoreCase) ||
+              e.Name.EndsWith(".cjs", StringComparison.OrdinalIgnoreCase) ||
+              e.Name.EndsWith(".mjs", StringComparison.OrdinalIgnoreCase)))
+        {
+            return;
+        }
+
+        _reloadTimer ??= new System.Threading.Timer(_ => _ = ReloadAsync(), null,
+            Timeout.Infinite, Timeout.Infinite);
+        _reloadTimer.Change(250, Timeout.Infinite);
+    }
+
+    private async Task ReloadAsync()
+    {
+        try
+        {
+            _bundle = Bundle.Build(_profile, out var names);
+            _state.Scripts = names;
+            _log.Info($"hot reload: {names.Count} script(s)");
+
+            PageSession[] sessions;
+            lock (_gate) sessions = _sessions.Values.ToArray();
+
+            var cdp = _cdp;
+            if (cdp is null || cdp.IsClosed) return;
+
+            foreach (var session in sessions)
+            {
+                try
+                {
+                    await cdp.SendAsync("Runtime.evaluate",
+                        new { expression = _bundle }, session.SessionId).ConfigureAwait(false);
+                    if (_profile.AutoReload)
+                    {
+                        await cdp.SendAsync("Page.reload",
+                            new { ignoreCache = false }, session.SessionId).ConfigureAwait(false);
+                    }
+                }
+                catch
+                {
+                    // page might have gone away
+                }
+            }
+
+            WriteState();
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("hot reload failed: " + ex.Message);
+        }
+    }
+
+    private static bool MatchesUrl(string url, IEnumerable<string> patterns)
+    {
+        if (string.IsNullOrEmpty(url)) return false;
+        foreach (var pattern in patterns)
+        {
+            if (Glob(url, pattern)) return true;
+        }
+        return false;
+    }
+
+    private static bool Glob(string text, string pattern)
+    {
+        if (string.IsNullOrEmpty(pattern)) return false;
+        var regex = "^" + System.Text.RegularExpressions.Regex.Escape(pattern)
+            .Replace("\\*", ".*")
+            .Replace("\\?", ".") + "$";
+        try
+        {
+            return System.Text.RegularExpressions.Regex.IsMatch(text, regex,
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool IsExcluded(string url)
+    {
+        if (string.IsNullOrEmpty(url)) return false;
+        if (_profile.Match.Count > 0 && !MatchesUrl(url, _profile.Match)) return true;
+        return MatchesUrl(url, _profile.Exclude);
+    }
+
+    private static string ShortUrl(string url)
+    {
+        if (string.IsNullOrEmpty(url)) return "(blank)";
+        return url.Length <= 90 ? url : url[..87] + "...";
+    }
+
+    private void WriteState(bool force = false)
+    {
+        if (!force && (DateTime.UtcNow - _lastStateWrite).TotalMilliseconds < 150) return;
+        _lastStateWrite = DateTime.UtcNow;
+
+        lock (_gate)
+        {
+            _state.Pages = _sessions.Values
+                .Select(s => new PageState { Url = s.Url, Injected = s.InjectCount > 0, DocumentStart = s.DocumentStart })
+                .ToList();
+            try
+            {
+                StateStore.Write(_profile, _state);
+            }
+            catch
+            {
+                // ignore
+            }
+        }
+    }
+
+    private void Stop()
+    {
+        if (_stopping) return;
+        _stopping = true;
+        try { _cts.Cancel(); } catch { /* ignore */ }
+    }
+
+    private void Cleanup()
+    {
+        if (_cleanupDone) return;
+        _cleanupDone = true;
+        _stopping = true;
+        try { _watcher?.Dispose(); } catch { /* ignore */ }
+        try { _reloadTimer?.Dispose(); } catch { /* ignore */ }
+        try { _cdp?.Dispose(); } catch { /* ignore */ }
+        try { _cts.Cancel(); } catch { /* ignore */ }
+        try
+        {
+            // Only remove the state file if it still belongs to this session;
+            // a restart may already have written a newer one.
+            var current = StateStore.Read(_profile);
+            if (current is null || current.Port == _port) StateStore.Clear(_profile);
+        }
+        catch
+        {
+            // ignore
+        }
+        _log.Info($"{_profile.DisplayName} closed");
+    }
+
+    public void Dispose()
+    {
+        Stop();
+        Cleanup();
+        _cts.Dispose();
+    }
+}
