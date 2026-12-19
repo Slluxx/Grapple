@@ -222,6 +222,23 @@ static void grapple_set_webview_args(int port)
     SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged);
 }
 
+static void grapple_set_qt_args(int port)
+{
+    wchar_t port_text[16];
+    swprintf(port_text, 16, L"%d", port);
+    SetEnvironmentVariableW(L"QTWEBENGINE_REMOTE_DEBUGGING", port_text);
+
+    wchar_t flags[4096];
+    DWORD length = GetEnvironmentVariableW(L"QTWEBENGINE_CHROMIUM_FLAGS", flags, 4096);
+    if (length >= 4096) length = 0;
+    if (length == 0) flags[0] = 0;
+
+    if (!wcsstr(flags, L"--remote-allow-origins")) {
+        wcscat_s(flags, 4096, L" --remote-allow-origins=*");
+    }
+    SetEnvironmentVariableW(L"QTWEBENGINE_CHROMIUM_FLAGS", flags);
+}
+
 typedef struct _GRAPPLE_HOST_ARGS {
     wchar_t host[MAX_PATH];
     wchar_t slug[128];
@@ -319,6 +336,8 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 
     if (_wcsicmp(kind, L"webview2") == 0) {
         grapple_set_webview_args(port);
+    } else if (_wcsicmp(kind, L"qtwebengine") == 0) {
+        grapple_set_qt_args(port);
     } else {
         grapple_patch_command_line(port);
     }

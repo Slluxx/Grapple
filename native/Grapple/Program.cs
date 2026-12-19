@@ -97,6 +97,13 @@ internal static class Program
         var profile = slug is null ? null : ProfileStore.Find(slug);
         if (profile is null || port <= 0) return 2;
 
+        // Some Chromium launchers start a short-lived bootstrap process and
+        // then the real browser, both without --type=. Only the first host for
+        // a given app/port should attach.
+        using var guard = new Mutex(initiallyOwned: true,
+            $@"Local\Grapple.Host.{profile.Name}.{port}", out var isFirstHost);
+        if (!isFirstHost) return 0;
+
         try
         {
             using var session = new InjectionSession(profile, port);

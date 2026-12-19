@@ -42,7 +42,7 @@ public sealed class Profile
     }
 
     [System.Text.Json.Serialization.JsonIgnore]
-    public bool IsElectron => string.Equals(Type, "electron", StringComparison.OrdinalIgnoreCase);
+    public bool IsElectron => AppTypes.IsElectron(Type);
 }
 
 public sealed class DetectedApp
@@ -50,6 +50,7 @@ public sealed class DetectedApp
     public string Exe { get; set; } = "";
     public string DisplayName { get; set; } = "";
     public string Type { get; set; } = "webview2";
+    public bool Verified { get; set; } = true;
     public string InstallDir { get; set; } = "";
     public string? AppRoot { get; set; }
     public List<string> Match { get; set; } = new();

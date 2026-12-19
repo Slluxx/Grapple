@@ -16,11 +16,16 @@ public static class ProcessUtil
         var expected = Path.GetFullPath(exePath);
         var installDir = Path.GetDirectoryName(expected) ?? "";
         var appRoot = Directory.GetParent(installDir)?.FullName ?? "";
+        var linksRoot = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Grapple", "links");
 
         // The launch hook can run an Electron app from a hardlink with a
         // different name (for example Discord.Grapple.exe) so Chromium's
-        // helper processes bypass the hook. Match the name prefix and verify
-        // the path below; a plain GetProcessesByName(name) would miss it.
+        // helper processes bypass the hook. CEF apps in read-only folders run
+        // from a per-user mirror under %LOCALAPPDATA%\Grapple\links. Match the
+        // name prefix and verify the path below; a plain GetProcessesByName
+        // call would miss both.
         foreach (var process in Process.GetProcesses())
         {
             try
@@ -43,7 +48,8 @@ public static class ProcessUtil
                 var full = Path.GetFullPath(file);
                 if (string.Equals(full, expected, StringComparison.OrdinalIgnoreCase) ||
                     full.StartsWith(installDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-                    (!string.IsNullOrEmpty(appRoot) && full.StartsWith(appRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+                    (!string.IsNullOrEmpty(appRoot) && full.StartsWith(appRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) ||
+                    full.StartsWith(linksRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                 {
                     result.Add(process);
                 }

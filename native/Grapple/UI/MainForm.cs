@@ -605,7 +605,7 @@ public sealed class MainForm : Form
         if (!LooksSupported(detected))
         {
             var result = MessageBox.Show(this,
-                $"\"{detected.DisplayName}\" doesn't look like an Electron or WebView2 app.\n\n" +
+                $"\"{detected.DisplayName}\" doesn't look like an Electron, WebView2, CEF, or Qt WebEngine app.\n\n" +
                 "Grapple may not be able to inject into it. Add it anyway?",
                 "Add app", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
             if (result != DialogResult.Yes) return;
@@ -669,26 +669,8 @@ public sealed class MainForm : Form
         }
     }
 
-    private static bool LooksSupported(DetectedApp detected)
-    {
-        if (detected.Type == "electron") return true;
-        try
-        {
-            var dir = detected.InstallDir;
-            if (File.Exists(Path.Combine(dir, "WebView2Loader.dll"))) return true;
-            foreach (var sub in Directory.EnumerateDirectories(dir).Take(30))
-            {
-                if (File.Exists(Path.Combine(sub, "WebView2Loader.dll"))) return true;
-            }
-            return Directory.EnumerateFiles(dir, "*.dll")
-                .Take(200)
-                .Any(file => Path.GetFileName(file).Contains("WebView2", StringComparison.OrdinalIgnoreCase));
-        }
-        catch
-        {
-            return false;
-        }
-    }
+    private static bool LooksSupported(DetectedApp detected) =>
+        detected.Verified || !AppTypes.IsWebView2(detected.Type);
 
     private void SetNotice(string text, int seconds = 6)
     {

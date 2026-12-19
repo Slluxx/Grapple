@@ -132,23 +132,35 @@ fn run() {
 
     let active = std::env::var("GRAPPLE_ACTIVE").ok().unwrap_or_default();
     let inherited_port = std::env::var("GRAPPLE_PORT").ok().and_then(|v| v.parse::<u16>().ok());
+    let child = is_child_process(&args);
 
     if !active.is_empty() {
         // Discord's outer stub starts the real Electron process. It inherits
         // our environment; it must get the same port but no second host.
         //
-        // Some Electron apps use helper processes with the same exe name. An
-        // IFEO launch hook would wrap those helpers too, which breaks Chromium's
-        // inherited IPC handles. Start the real Electron process from a hardlink
-        // with a different name so its own children bypass the IFEO entry.
+        // Some Electron and CEF apps use helper processes with the same exe
+        // name. An IFEO launch hook would wrap those helpers too, which breaks
+        // Chromium's inherited IPC handles. Start the real process from a
+        // hardlink with a different name so its own children bypass the IFEO
+        // entry.
         let port = existing_port(&args).or(inherited_port);
         match port {
             Some(port) => {
-                let image = redirect_inner(&image, &config);
+                let image = redirect_inner(&image, &config, child);
                 launch(image, args, &config, port, false)
             }
             None => launch_disabled(image, args, &config),
         }
+        return;
+    }
+
+    if child {
+        // CEF sandboxed helpers can lose our environment block. The browser
+        // process already runs the host and opened the debugging port, so only
+        // start this helper (through the hardlink) without spawning a second
+        // host.
+        let image = redirect_inner(&image, &config, true);
+        launch(image, args, &config, inherited_port.unwrap_or(0), false);
         return;
     }
 
@@ -158,6 +170,7 @@ fn run() {
         return;
     }
 
+    let image = redirect_inner(&image, &config, false);
     launch(image, args, &config, port, true);
 }
 
@@ -170,7 +183,7 @@ fn launch_disabled(image: String, args: String, config: &Config) {
     set_env("GRAPPLE_PORT", "");
     set_env("GRAPPLE_SLUG", &config.slug);
 
-    let image = redirect_inner(&image, config);
+    let image = redirect_inner(&image, config, is_child_process(&args));
     match create_process(&image, &args, &[]) {
         Ok(started) => {
             detach(started.pid);
@@ -189,7 +202,7 @@ fn launch(image: String, args: String, config: &Config, port: u16, spawn_host: b
     set_env("GRAPPLE_SLUG", &config.slug);
 
     let lower_args = args.to_lowercase();
-    let child_process = lower_args.contains("--type=");
+    let child_process = is_child_process(&args);
     let mut extra: Vec<String> = Vec::new();
 
     if config.kind.eq_ignore_ascii_case("webview2") {
@@ -208,6 +221,8 @@ fn launch(image: String, args: String, config: &Config, port: u16, spawn_host: b
             merged.push_str("--remote-allow-origins=*");
         }
         set_env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", &merged);
+    } else if config.kind.eq_ignore_ascii_case("qtwebengine") {
+        set_qt_remote_debugging(port);
     } else if !child_process {
         if !lower_args.contains("--remote-debugging-port") {
             extra.push(format!("--remote-debugging-port={port}"));
@@ -231,6 +246,21 @@ fn launch(image: String, args: String, config: &Config, port: u16, spawn_host: b
             launch_plain(image, Some(args));
         }
     }
+}
+
+fn set_qt_remote_debugging(port: u16) {
+    // Qt WebEngine reads its DevTools port from the environment instead of the
+    // command line. Extra Chromium switches go through the flags variable.
+    set_env("QTWEBENGINE_REMOTE_DEBUGGING", &port.to_string());
+
+    let mut flags = std::env::var("QTWEBENGINE_CHROMIUM_FLAGS").unwrap_or_default();
+    if !flags.to_lowercase().contains("--remote-allow-origins") {
+        if !flags.is_empty() {
+            flags.push(' ');
+        }
+        flags.push_str("--remote-allow-origins=*");
+    }
+    set_env("QTWEBENGINE_CHROMIUM_FLAGS", &flags);
 }
 
 fn launch_plain(image: String, args: Option<String>) {
@@ -416,11 +446,21 @@ fn same_app(image: &str, config: &Config) -> bool {
     !install.is_empty() && image.to_lowercase().starts_with(&(install.to_lowercase() + "\\"))
 }
 
-fn redirect_inner(image: &str, config: &Config) -> String {
-    if !config.kind.eq_ignore_ascii_case("electron") {
+fn redirect_inner(image: &str, config: &Config, child: bool) -> String {
+    // Electron starts helper processes from the same executable and needs the
+    // hardlink so they bypass the IFEO entry. CEF's sandbox does not accept a
+    // helper that was wrapped by the hook, so its main process runs from the
+    // hardlink too and all helpers inherit that path naturally. WebView2 and
+    // Qt WebEngine use separate subprocess executables.
+    let electron = config.kind.eq_ignore_ascii_case("electron");
+    let cef = config.kind.eq_ignore_ascii_case("cef");
+    if !electron && !cef {
         return image.to_string();
     }
-    if normalize(image).eq_ignore_ascii_case(&normalize(&config.target)) {
+    // Keep an Electron main process under its real name; only its helpers get
+    // the hardlink. Some apps launch helpers from the exact same path, so the
+    // child flag matters as much as a different path. CEF always redirects.
+    if electron && !child && normalize(image).eq_ignore_ascii_case(&normalize(&config.target)) {
         return image.to_string();
     }
 
@@ -438,7 +478,27 @@ fn redirect_inner(image: &str, config: &Config) -> String {
         None => return image.to_string(),
     };
     if copy.is_file() {
-        return copy.to_string_lossy().to_string();
+        // A replacing updater breaks the hardlink. Recreate it when the real
+        // exe is newer than the linked copy.
+        let fresh = match (fs::metadata(&copy), fs::metadata(image)) {
+            (Ok(linked), Ok(real)) => match (linked.modified(), real.modified()) {
+                (Ok(linked_time), Ok(real_time)) => linked_time >= real_time,
+                _ => true,
+            },
+            _ => true,
+        };
+        if fresh {
+            return copy.to_string_lossy().to_string();
+        }
+        if fs::remove_file(&copy).is_err() {
+            if cef {
+                if let Some(mirrored) = mirror_inner(image, config) {
+                    log(&format!("mirrored {}", mirrored));
+                    return mirrored;
+                }
+            }
+            return copy.to_string_lossy().to_string();
+        }
     }
 
     let existing = wide_z(image);
@@ -449,6 +509,15 @@ fn redirect_inner(image: &str, config: &Config) -> String {
     if linked == 0 {
         let copied = unsafe { CopyFileW(existing.as_ptr(), target.as_ptr(), 0) };
         if copied == 0 {
+            // Program Files and other read-only folders do not allow the
+            // hardlink beside the exe. CEF also needs its resources next to the
+            // executable, so build a per-user mirror of the folder instead.
+            if cef {
+                if let Some(mirrored) = mirror_inner(image, config) {
+                    log(&format!("mirrored {}", mirrored));
+                    return mirrored;
+                }
+            }
             log(&format!("could not create inner copy for {image}"));
             return image.to_string();
         }
@@ -458,6 +527,78 @@ fn redirect_inner(image: &str, config: &Config) -> String {
     }
 
     copy.to_string_lossy().to_string()
+}
+
+/// Builds a writable per-user mirror of a read-only CEF folder. Files are
+/// hardlinked where possible (no extra disk space) and copied otherwise.
+fn mirror_inner(image: &str, config: &Config) -> Option<String> {
+    let source_dir = Path::new(image).parent()?;
+    let stem = Path::new(image).file_stem()?.to_string_lossy().to_string();
+    let local = std::env::var("LOCALAPPDATA").ok()?;
+    let base = Path::new(&local).join("Grapple").join("links").join(&config.slug);
+
+    let metadata = fs::metadata(image).ok()?;
+    let stamp = format!(
+        "{}-{}",
+        metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs(),
+        metadata.len()
+    );
+    let mirror = base.join(&stamp);
+    let marker = mirror.join(".ready");
+    // The mirror exe needs a different file name. IFEO is keyed by file name,
+    // not by folder, so helpers must use the Grapple name to bypass the hook.
+    let mirrored_exe = mirror.join(format!("{stem}.Grapple.exe"));
+    if marker.is_file() && mirrored_exe.is_file() {
+        return Some(mirrored_exe.to_string_lossy().to_string());
+    }
+
+    let _ = fs::remove_dir_all(&mirror);
+    fs::create_dir_all(&mirror).ok()?;
+    copy_tree(source_dir, &mirror, 0)?;
+    if fs::hard_link(image, &mirrored_exe).is_err() && fs::copy(image, &mirrored_exe).is_err() {
+        return None;
+    }
+    let _ = fs::write(&marker, b"1");
+
+    // Remove older mirrors best-effort. A running app may still hold one.
+    if let Ok(entries) = fs::read_dir(&base) {
+        for entry in entries.flatten() {
+            if entry.file_name() != OsStr::new(&stamp) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
+    Some(mirrored_exe.to_string_lossy().to_string())
+}
+
+fn copy_tree(source: &Path, target: &Path, depth: u32) -> Option<()> {
+    if depth > 16 {
+        return Some(());
+    }
+    let entries = fs::read_dir(source).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().to_lowercase().ends_with(".grapple.exe") {
+            continue;
+        }
+        let from = entry.path();
+        let to = target.join(&name);
+        let file_type = match entry.file_type() {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        if file_type.is_dir() {
+            if fs::create_dir_all(&to).is_ok() {
+                copy_tree(&from, &to, depth + 1);
+            }
+        } else if file_type.is_file() {
+            if fs::hard_link(&from, &to).is_err() {
+                let _ = fs::copy(&from, &to);
+            }
+        }
+    }
+    Some(())
 }
 
 fn normalize(path: &str) -> String {
@@ -516,6 +657,10 @@ fn take_token(text: &str) -> Option<(String, usize)> {
     }
     let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
     Some((trimmed[..end].to_string(), start + end))
+}
+
+fn is_child_process(args: &str) -> bool {
+    args.to_lowercase().contains("--type=")
 }
 
 fn existing_port(args: &str) -> Option<u16> {

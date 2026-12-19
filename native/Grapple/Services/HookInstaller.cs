@@ -199,6 +199,19 @@ public static class HookInstaller
                 // The app may still be running; the next uninstall can clean it.
             }
         }
+
+        // CEF apps in read-only folders use a per-user hardlink mirror.
+        try
+        {
+            var links = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Grapple", "links", profile.Name);
+            if (Directory.Exists(links)) Directory.Delete(links, recursive: true);
+        }
+        catch
+        {
+            // The app may still be running; the next uninstall can clean it.
+        }
     }
 
     /// <summary>Runs elevated: restore the previous Debugger value or remove ours.</summary>

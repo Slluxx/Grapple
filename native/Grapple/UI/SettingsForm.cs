@@ -123,7 +123,7 @@ public sealed class SettingsForm : Form
     }
 
     private static string TypeName(Profile profile) =>
-        profile.IsElectron ? "Electron app" : "WebView2 / Tauri app";
+        AppTypes.Label(profile.Type);
 
     private TextBox Input(bool multiline = false) => new()
     {

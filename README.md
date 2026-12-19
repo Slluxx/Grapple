@@ -6,6 +6,11 @@ Works with:
 
 - **Electron apps** — Discord, VS Code, Slack, Obsidian, Signal, …
 - **Tauri / WebView2 apps** — Modrinth App and many modern desktop apps
+- **CEF / NW.js apps** — apps built on Chromium Embedded Framework
+- **Qt WebEngine apps** — experimental; uses Qt's own debugging environment variables
+
+Grapple detects the engine from the app folder and chooses the matching launch
+flags automatically.
 
 Set up an app once. After that, start it normally from the desktop, Start menu,
 taskbar, or its updater. Your scripts load every time. The Grapple window does
@@ -64,16 +69,21 @@ starts the hidden host, and stays as a tiny waiting parent so Chromium keeps its
 inherited handles.
 
 - **Works for every launch route** — shortcuts, taskbar, file association, updater.
-- **Survives app updates.** For Electron apps the hook creates a tiny same-folder
-  hardlink of the real exe so helper processes bypass the hook; it is recreated
-  after updates. The app itself is not patched or renamed.
+- **Survives app updates.** The hook uses a tiny same-folder hardlink named
+  `<app>.Grapple.exe` (the same file on disk, recreated after updates). Electron
+  keeps its real exe name and only starts helpers from the link. CEF starts the
+  browser from the link itself so its sandboxed helpers inherit the same path
+  and bypass the hook. The real app file is never patched.
 - **One administrator prompt** when installing or removing (Windows registry).
 - Uses the `Image File Execution Options` registry key. If another debugger is
   already configured for that exe, Grapple keeps it and restores it on removal.
-- Electron apps that launch helper copies of their own exe are handled by
-  starting the real Electron process through a tiny same-folder hardlink, so
-  Chromium's helpers stay out of the hook. If an app still misbehaves, switch to
-  the DLL shim from the app menu.
+- Some Electron apps launch helper copies of their own exe. Those helpers are
+  sent through the hardlink as well, so they stay out of the hook. CEF's sandbox
+  rejects helpers that were wrapped by the hook, which is why a CEF browser
+  runs from the hardlink from the start. If the app folder is read-only (for
+  example under `Program Files`), CEF uses a per-user hardlink mirror in
+  `%LOCALAPPDATA%\Grapple\links\<app>` instead; no administrator rights are
+  needed. If an app still misbehaves, switch to the DLL shim from the app menu.
 
 You can switch methods at any time from the app card. Your scripts are never
 touched.
@@ -280,9 +290,9 @@ if (location.pathname.startsWith("/wrapper/")) {
 }
 ```
 
-Grapple adds the wrapper URL automatically when it detects Modrinth App. If
-you already added the app before this match existed, add it to **Run on these
-pages** so the runtime is injected there too:
+New WebView2 profiles run on all `http(s)` pages, so the wrapper URL is covered
+automatically. If you narrowed **Run on these pages**, add the wrapper pattern
+so the runtime is injected there too:
 
 ```json
 "match": [
@@ -342,10 +352,21 @@ For the **DLL shim**, the small files live next to the app:
 <app folder>\grapple.shim.ini
 ```
 
-For Electron apps using the **launch hook**, a hardlink named
-`<app>.Grapple.exe` sits beside the real exe. It is the same file on disk
-(no extra copy), lets Chromium helper processes bypass the hook, and is removed
-when injection is uninstalled.
+For Electron and CEF apps using the **launch hook**, a hardlink named
+`<app>.Grapple.exe` sits beside the real exe. It is the same file on disk (no
+extra copy) and is removed when injection is uninstalled. Electron keeps its
+real exe name and starts only helper processes from the link. CEF starts the
+browser itself from the link, so all of its helpers naturally use the same
+path. The link is refreshed when the app replaces its exe.
+
+If the app folder is read-only, CEF gets a per-user mirror instead:
+
+```
+%LOCALAPPDATA%\Grapple\links\<app>\<version>\<exe>.Grapple.exe
+```
+
+The mirror uses hardlinks for the app files (copies only when a hardlink is not
+possible), is refreshed when the exe changes, and is removed with the hook.
 
 The Grapple exe itself is not copied into the app folder.
 
@@ -377,22 +398,30 @@ normally do not call it yourself.
 
 ## How it works
 
-Electron and WebView2 are Chromium. Chromium can expose a local DevTools
-endpoint. At launch, the shim or launch hook adds:
+Electron, WebView2, CEF, and Qt WebEngine all run Chromium underneath, so they
+can expose a local DevTools endpoint. At launch, the shim or launch hook adds
+the equivalent of:
 
 ```
 --remote-debugging-port=<free port>
 --remote-allow-origins=*
 ```
 
-For WebView2 apps the same values are placed in
-`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`. A small hidden host connects to the
-endpoint and asks Chromium to run your scripts in every page and iframe. The host
-also handles hot reload, F12, page filters, and reconnects if the app replaces its
-window. It exits when the app exits.
+Each engine receives them its own way:
 
-- No app file is patched, renamed, or replaced. The shim adds proxy DLLs; the
-  launch hook may add one `<app>.Grapple.exe` hardlink for Electron apps.
+- **Electron and CEF / NW.js** — appended to the app's command line.
+- **WebView2** — placed in `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`.
+- **Qt WebEngine** — `QTWEBENGINE_REMOTE_DEBUGGING` plus
+  `QTWEBENGINE_CHROMIUM_FLAGS`.
+
+A small hidden host connects to the endpoint and asks Chromium to run your
+scripts in every page and iframe. The host also handles hot reload, F12, page
+filters, and reconnects if the app replaces its window. It exits when the app
+exits.
+
+- No app file is patched or replaced. The shim adds proxy DLLs; the launch hook
+  may add one `<app>.Grapple.exe` hardlink. Electron runs its real main exe and
+  only helpers use the link; CEF runs the browser from the link.
 - The debugging port listens on `127.0.0.1` only, and only while the app runs.
 - The app is never started twice by Grapple.
 
@@ -433,6 +462,20 @@ is a separate Edge window; it reconnects when you reopen it.
 Make sure it really uses WebView2 (Tauri v2, not an older WebView1 app). Try the
 launch hook method, and check the per-app log. Do not run the app as administrator.
 
+**A CEF or NW.js app does not inject.**
+
+Some CEF apps disable command-line configuration internally
+(`command_line_args_disabled`) or override the switch list. Try the DLL shim,
+and check the per-app log. NW.js apps normally accept the standard Chromium
+switch.
+
+**A Qt WebEngine app does not inject.**
+
+Qt support is experimental. Qt 5.6+ reads `QTWEBENGINE_REMOTE_DEBUGGING`, but an
+app can set the variable itself or replace Qt's environment handling. Try the
+DLL shim; if the app still does not open a DevTools port, its engine needs a
+different attachment strategy.
+
 **A separate WebView2 ad or popup does not close.**
 
 Add its URL to **Run on these pages**. If hiding its contents leaves a native
@@ -455,7 +498,17 @@ The app card menu has **Open log file**.
 
 ## Known limits
 
-- Only the **page/renderer** side is injected, not Electron's main process.
+- Only the **page/renderer** side is injected, not the app's native main process.
+- CEF apps must allow the standard `remote-debugging-port` switch. Apps that
+  hard-code their CefSettings or disable command-line arguments need a shim or
+  may not be injectable.
+- With the launch hook, a CEF browser runs as `<app>.Grapple.exe`. An app that
+  derives its user-data folder or single-instance name from its executable file
+  name can therefore use a separate profile or allow a second instance. Use the
+  DLL shim when that matters.
+- Qt WebEngine support is experimental.
+- Sciter, Flutter, Unity/Unreal, and other non-Chromium UI engines are not
+  supported.
 - Scripts are plain page scripts; there is no `import`/`require` resolution.
 - The debugging port is local, but any local process can connect while the app
   runs. This is how CDP works.

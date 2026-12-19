@@ -83,24 +83,22 @@ public static class Injector
     /// <summary>Refresh paths, detector data and per-user hook/shim configs.</summary>
     public static void Refresh(Profile profile)
     {
-        if (profile.IsElectron)
+        try
         {
-            try
+            var detected = Detector.Detect(profile.Exe);
+            if (!string.Equals(profile.AppRoot, detected.AppRoot, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(profile.InstallDir, detected.InstallDir, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(profile.Type, detected.Type, StringComparison.OrdinalIgnoreCase))
             {
-                var detected = Detector.Detect(profile.Exe);
-                if (!string.Equals(profile.AppRoot, detected.AppRoot, StringComparison.OrdinalIgnoreCase) ||
-                    !string.Equals(profile.InstallDir, detected.InstallDir, StringComparison.OrdinalIgnoreCase))
-                {
-                    profile.AppRoot = detected.AppRoot;
-                    profile.InstallDir = detected.InstallDir;
-                    profile.Type = detected.Type;
-                    ProfileStore.Save(profile);
-                }
+                profile.AppRoot = detected.AppRoot;
+                profile.InstallDir = detected.InstallDir;
+                profile.Type = detected.Type;
+                ProfileStore.Save(profile);
             }
-            catch
-            {
-                // The app may have been uninstalled; leave the profile intact.
-            }
+        }
+        catch
+        {
+            // The app may have been uninstalled; leave the profile intact.
         }
 
         if (string.Equals(profile.Method, HookInstaller.MethodName, StringComparison.OrdinalIgnoreCase))
