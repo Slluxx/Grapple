@@ -164,21 +164,29 @@ static void grapple_patch_iat(const char* name, void* replacement)
     }
 }
 
-static void grapple_patch_command_line(int port)
+static int grapple_patch_command_line(int port)
 {
     GRAPPLE_UNICODE_STRING* command = grapple_command_line();
-    if (!command || !command->Buffer) return;
+    if (!command || !command->Buffer) return port;
+
+    int existing_port = grapple_port_from_text(command->Buffer);
+    if (existing_port > 0) port = existing_port;
 
     wchar_t suffix[128];
-    swprintf(suffix, 128, L" --remote-debugging-port=%d --remote-allow-origins=*", port);
+    if (existing_port > 0) {
+        if (wcsstr(command->Buffer, L"--remote-allow-origins")) return port;
+        swprintf(suffix, 128, L" --remote-allow-origins=*");
+    } else {
+        swprintf(suffix, 128, L" --remote-debugging-port=%d --remote-allow-origins=*", port);
+    }
 
     size_t original_length = wcslen(command->Buffer);
     size_t suffix_length = wcslen(suffix);
     size_t bytes = (original_length + suffix_length + 1) * sizeof(wchar_t);
-    if (bytes > 0xFFFF) return;
+    if (bytes > 0xFFFF) return port;
 
     wchar_t* copy = (wchar_t*)HeapAlloc(GetProcessHeap(), 0, bytes);
-    if (!copy) return;
+    if (!copy) return port;
     wcscpy(copy, command->Buffer);
     wcscat(copy, suffix);
     g_command_line_w = copy;
@@ -197,9 +205,10 @@ static void grapple_patch_command_line(int port)
     // use the copy resolved in their import table. Patch both paths.
     grapple_patch_iat("GetCommandLineW", (void*)grapple_get_command_line_w);
     grapple_patch_iat("GetCommandLineA", (void*)grapple_get_command_line_a);
+    return port;
 }
 
-static void grapple_set_webview_args(int port)
+static int grapple_set_webview_args(int port)
 {
     wchar_t existing[4096];
     DWORD length = GetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", existing, 4096);
@@ -220,6 +229,7 @@ static void grapple_set_webview_args(int port)
         wcscat(merged, L" --remote-allow-origins=*");
     }
     SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged);
+    return port;
 }
 
 static void grapple_set_qt_args(int port)
@@ -335,11 +345,11 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
     SetEnvironmentVariableW(L"GRAPPLE_SLUG", slug);
 
     if (_wcsicmp(kind, L"webview2") == 0) {
-        grapple_set_webview_args(port);
+        port = grapple_set_webview_args(port);
     } else if (_wcsicmp(kind, L"qtwebengine") == 0) {
         grapple_set_qt_args(port);
     } else {
-        grapple_patch_command_line(port);
+        port = grapple_patch_command_line(port);
     }
 
     GRAPPLE_HOST_ARGS* args = (GRAPPLE_HOST_ARGS*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(GRAPPLE_HOST_ARGS));

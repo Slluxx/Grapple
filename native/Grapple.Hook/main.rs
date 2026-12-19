@@ -197,6 +197,9 @@ fn launch_disabled(image: String, args: String, config: &Config) {
 }
 
 fn launch(image: String, args: String, config: &Config, port: u16, spawn_host: bool) {
+    // If the app already carries a debugging port, attach to that one instead
+    // of starting a host for a port the app never opens.
+    let mut port = existing_port(&args).unwrap_or(port);
     set_env("GRAPPLE_ACTIVE", "1");
     set_env("GRAPPLE_PORT", &port.to_string());
     set_env("GRAPPLE_SLUG", &config.slug);
@@ -207,6 +210,10 @@ fn launch(image: String, args: String, config: &Config, port: u16, spawn_host: b
 
     if config.kind.eq_ignore_ascii_case("webview2") {
         let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+        if let Some(existing_port) = existing_port(&existing) {
+            port = existing_port;
+            set_env("GRAPPLE_PORT", &port.to_string());
+        }
         let mut merged = existing;
         if !merged.to_lowercase().contains("--remote-debugging-port") {
             if !merged.is_empty() {
