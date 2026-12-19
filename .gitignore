@@ -3,8 +3,9 @@ bin/
 obj/
 .vs/
 
+# Build output
+/dist/
+/native/artifacts/
+
 # Local tool caches
 *.user
-
-# Generated shim export lists
-native/artifacts/*.def
