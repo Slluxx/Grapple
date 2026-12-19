@@ -30,6 +30,9 @@ public sealed class InjectionSession : IDisposable
         public int InjectCount { get; set; }
         public string? MainFrameId { get; set; }
         public string? ScriptId { get; set; }
+        // CEF pages are driven through their own page WebSocket. Other
+        // engines keep using the browser WebSocket plus flat sessions.
+        public CdpClient? Client { get; init; }
     }
 
     private readonly Profile _profile;
@@ -46,15 +49,17 @@ public sealed class InjectionSession : IDisposable
     private FileSystemWatcher? _watcher;
     private System.Threading.Timer? _reloadTimer;
     private int _port;
+    private readonly int? _fallbackPort;
     private bool _stopping;
     private bool _cleanupDone;
     private DateTime _lastStateWrite = DateTime.MinValue;
 
-    public InjectionSession(Profile profile, int port)
+    public InjectionSession(Profile profile, int port, int? fallbackPort = null)
     {
         _profile = profile;
         _log = new Logger(Paths.LogPath(profile.Name));
         _port = port;
+        _fallbackPort = fallbackPort;
     }
 
     private string GuardedBundle =>
@@ -92,7 +97,10 @@ public sealed class InjectionSession : IDisposable
             }
 
             _log.Info($"host attached to pid {_state.Pid} (port {_port}, {scriptNames.Count} script(s))");
-            await MonitorAsync();
+            if (string.Equals(_profile.Type, "cef", StringComparison.OrdinalIgnoreCase))
+                await MonitorCefAsync();
+            else
+                await MonitorAsync();
         }
         catch (OperationCanceledException)
         {
@@ -115,6 +123,7 @@ public sealed class InjectionSession : IDisposable
     {
         var deadline = DateTime.UtcNow.AddSeconds(25);
         var startedAt = DateTime.UtcNow;
+        var fallbackAt = startedAt.AddMilliseconds(1200);
         var connected = false;
 
         while (DateTime.UtcNow < deadline && !_cts.IsCancellationRequested)
@@ -126,29 +135,23 @@ public sealed class InjectionSession : IDisposable
                 throw new InvalidOperationException("The app exited before its DevTools port became ready.");
             }
 
-            try
+            var got = await TryDevToolsAsync(_port).ConfigureAwait(false);
+
+            // A few CEF apps build their own switch list and ignore the
+            // requested port, opening CEF's default 9222 instead. Give the
+            // requested port a head start, then try the fallback.
+            if (!got && _fallbackPort is int fallback && fallback != _port &&
+                DateTime.UtcNow >= fallbackAt)
             {
-                using var response = await Http.GetAsync($"http://127.0.0.1:{_port}/json/version", _cts.Token)
-                    .ConfigureAwait(false);
-                if (response.IsSuccessStatusCode)
-                {
-                    var text = await response.Content.ReadAsStringAsync(_cts.Token).ConfigureAwait(false);
-                    using var doc = JsonDocument.Parse(text);
-                    if (doc.RootElement.TryGetProperty("webSocketDebuggerUrl", out var ws) &&
-                        ws.GetString() is { Length: > 0 } url)
-                    {
-                        _browserWsUrl = url;
-                        if (doc.RootElement.TryGetProperty("Browser", out var browser))
-                            _state.Browser = browser.GetString();
-                        connected = true;
-                        _log.Info($"port ready at {_clock.ElapsedMilliseconds} ms");
-                        break;
-                    }
-                }
+                got = await TryDevToolsAsync(fallback).ConfigureAwait(false);
+                if (got) _port = fallback;
             }
-            catch
+
+            if (got)
             {
-                // port not up yet
+                connected = true;
+                _log.Info($"port ready at {_clock.ElapsedMilliseconds} ms");
+                break;
             }
 
             await Task.Delay(4, _cts.Token).ConfigureAwait(false);
@@ -156,8 +159,46 @@ public sealed class InjectionSession : IDisposable
 
         if (!connected) throw new InvalidOperationException("The app never opened its DevTools endpoint.");
 
+        // CEF behaves best without a browser-level agent: connecting one while
+        // the first window is being created can stall its frame targets, and
+        // holding target sessions makes Steam show a debugger infobar. Use a
+        // page WebSocket per target instead. They are discovered from /json/list
+        // over plain HTTP, which does not create an agent connection.
+        if (string.Equals(_profile.Type, "cef", StringComparison.OrdinalIgnoreCase))
+        {
+            _log.Info($"connected to {_state.Browser ?? "CEF"} at {_clock.ElapsedMilliseconds} ms");
+            return;
+        }
+
         await ConnectClientAsync().ConfigureAwait(false);
         _log.Info($"connected to {_state.Browser ?? "DevTools"} at {_clock.ElapsedMilliseconds} ms");
+    }
+
+    private async Task<bool> TryDevToolsAsync(int port)
+    {
+        try
+        {
+            using var response = await Http.GetAsync($"http://127.0.0.1:{port}/json/version", _cts.Token)
+                .ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode) return false;
+
+            var text = await response.Content.ReadAsStringAsync(_cts.Token).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(text);
+            if (!doc.RootElement.TryGetProperty("webSocketDebuggerUrl", out var ws) ||
+                ws.GetString() is not { Length: > 0 } url)
+                return false;
+
+            _browserWsUrl = url;
+            _port = port;
+            _state.Port = port;
+            if (doc.RootElement.TryGetProperty("Browser", out var browser))
+                _state.Browser = browser.GetString();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private async Task ConnectClientAsync()
@@ -168,8 +209,12 @@ public sealed class InjectionSession : IDisposable
         _cdp = client;
 
         await client.SendAsync("Target.setDiscoverTargets", new { discover = true }, null, _cts.Token);
+        // CEF can create its UI target before it delivers attachedToTarget and
+        // then leave that target waiting for a debugger. Pausing new targets is
+        // not reliable there, so attach without holding the first document.
+        var pauseOnStart = !string.Equals(_profile.Type, "cef", StringComparison.OrdinalIgnoreCase);
         await client.SendAsync("Target.setAutoAttach",
-            new { autoAttach = true, waitForDebuggerOnStart = true, flatten = true }, null, _cts.Token);
+            new { autoAttach = true, waitForDebuggerOnStart = pauseOnStart, flatten = true }, null, _cts.Token);
         _log.Info($"auto-attach armed at {_clock.ElapsedMilliseconds} ms");
     }
 
@@ -233,24 +278,224 @@ public sealed class InjectionSession : IDisposable
     }
 
     /// <summary>
+    /// CEF page targets are discovered over HTTP and driven through their own
+    /// page WebSocket. The browser endpoint is never given an agent session, so
+    /// CEF can create its first window normally.
+    /// </summary>
+    private async Task MonitorCefAsync()
+    {
+        var nextReconcile = DateTime.UtcNow.AddSeconds(1);
+        while (!_cts.IsCancellationRequested)
+        {
+            try
+            {
+                if (!ProcessUtil.IsRunning(_profile.Exe)) return;
+            }
+            catch
+            {
+                // ignore, try again next tick
+            }
+
+            await ScanCefTargetsAsync().ConfigureAwait(false);
+
+            if (DateTime.UtcNow >= nextReconcile)
+            {
+                await ReconcilePagesAsync().ConfigureAwait(false);
+                nextReconcile = DateTime.UtcNow.AddSeconds(1);
+            }
+
+            try
+            {
+                await Task.Delay(200, _cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+        }
+    }
+
+    private async Task ScanCefTargetsAsync()
+    {
+        var targets = new List<(string Id, string Url, string Title, string WebSocketUrl)>();
+        try
+        {
+            using var response = await Http.GetAsync($"http://127.0.0.1:{_port}/json/list", _cts.Token)
+                .ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode) return;
+
+            var text = await response.Content.ReadAsStringAsync(_cts.Token).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(text);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return;
+
+            foreach (var target in doc.RootElement.EnumerateArray())
+            {
+                var type = target.TryGetProperty("type", out var typeElement) ? typeElement.GetString() : null;
+                if (!string.Equals(type, "page", StringComparison.OrdinalIgnoreCase)) continue;
+
+                var id = target.TryGetProperty("id", out var idElement) ? idElement.GetString() : null;
+                var ws = target.TryGetProperty("webSocketDebuggerUrl", out var wsElement)
+                    ? wsElement.GetString()
+                    : null;
+                if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(ws)) continue;
+
+                var title = target.TryGetProperty("title", out var titleElement)
+                    ? titleElement.GetString() ?? ""
+                    : "";
+                if (string.Equals(title, "SharedJSContext", StringComparison.OrdinalIgnoreCase)) continue;
+                // CEF creates a lot of hidden about:blank helper targets. The
+                // real window gets a title once it exists, so wait for one
+                // instead of attaching to every transient helper context.
+                if (string.IsNullOrWhiteSpace(title)) continue;
+
+                var url = target.TryGetProperty("url", out var urlElement)
+                    ? urlElement.GetString() ?? ""
+                    : "";
+                if (IsExcluded(url)) continue;
+
+                targets.Add((id, url, title, ws));
+            }
+        }
+        catch
+        {
+            // endpoint may be between navigations
+            return;
+        }
+
+        var live = targets.Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+        foreach (var session in _sessions.Values.Where(s => s.Client is not null))
+        {
+            if (!live.Contains(session.TargetId)) RemoveCefPage(session);
+        }
+
+        foreach (var target in targets)
+        {
+            if (_sessions.TryGetValue(target.Id, out var existing))
+            {
+                if (!string.IsNullOrEmpty(target.Url) && !string.Equals(existing.Url, target.Url, StringComparison.Ordinal))
+                {
+                    existing.Url = target.Url;
+                    WriteState();
+                }
+                continue;
+            }
+
+            await AttachCefPageAsync(target.Id, target.Url, target.WebSocketUrl).ConfigureAwait(false);
+        }
+    }
+
+    private async Task AttachCefPageAsync(string targetId, string url, string webSocketUrl)
+    {
+        CdpClient? client = null;
+        try
+        {
+            client = await CdpClient.ConnectAsync(webSocketUrl, _cts.Token).ConfigureAwait(false);
+            var session = new PageSession
+            {
+                SessionId = targetId,
+                TargetId = targetId,
+                Url = url,
+                Client = client,
+            };
+
+            if (!_sessions.TryAdd(targetId, session))
+            {
+                await client.DisposeAsync().ConfigureAwait(false);
+                return;
+            }
+
+            client.EventReceived += (method, parameters, _) => OnEventAsync(method, parameters, targetId);
+            client.Closed += () => RemoveCefPage(session);
+
+            var added = await client.SendAsync("Page.addScriptToEvaluateOnNewDocument",
+                    new { source = GuardedBundle }, null, _cts.Token)
+                .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            if (added.TryGetProperty("identifier", out var identifier))
+                session.ScriptId = identifier.GetString();
+            await client.SendAsync("Runtime.addBinding",
+                    new { name = "__grappleDevTools" }, null, _cts.Token)
+                .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            await client.SendAsync("Runtime.enable", null, null, _cts.Token)
+                .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            await client.SendAsync("Page.enable", null, null, _cts.Token)
+                .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+
+            try
+            {
+                var frameTree = await client.SendAsync("Page.getFrameTree", null, null, _cts.Token)
+                    .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                if (frameTree.TryGetProperty("frameTree", out var tree) &&
+                    tree.TryGetProperty("frame", out var frame) &&
+                    frame.TryGetProperty("id", out var frameId))
+                    session.MainFrameId = frameId.GetString();
+            }
+            catch
+            {
+                // frame events will fill this in
+            }
+
+            try
+            {
+                var result = await client.SendAsync("Runtime.evaluate",
+                        new { expression = GuardedBundleResult, returnByValue = true }, null, _cts.Token)
+                    .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                if (result.TryGetProperty("result", out var value) &&
+                    value.TryGetProperty("value", out var injected) &&
+                    injected.ValueKind == JsonValueKind.True)
+                {
+                    session.InjectCount++;
+                    _log.Info($"injected {ShortUrl(url)} [live page] at {_clock.ElapsedMilliseconds} ms");
+                }
+            }
+            catch
+            {
+                // the document may still be starting; reconciliation retries
+            }
+
+            WriteState(force: true);
+        }
+        catch (Exception ex)
+        {
+            if (client is not null)
+            {
+                _sessions.TryRemove(targetId, out _);
+                try { await client.DisposeAsync().ConfigureAwait(false); } catch { /* ignore */ }
+            }
+            _log.Warn($"injection setup failed for {ShortUrl(url)}: {ex.Message}");
+        }
+    }
+
+    private void RemoveCefPage(PageSession session)
+    {
+        if (_sessions.TryGetValue(session.TargetId, out var current) && ReferenceEquals(current, session))
+        {
+            if (_sessions.TryRemove(session.TargetId, out _))
+            {
+                try { session.Client?.DisposeAsync(); } catch { /* ignore */ }
+                _log.Info("page closed");
+                WriteState(force: true);
+            }
+        }
+    }
+
+    /// <summary>
     /// A page can be attached in the middle of a navigation before Chromium
     /// starts delivering events for its new document. Check once per second and
     /// inject into any page that still has no runtime.
     /// </summary>
     private async Task ReconcilePagesAsync()
     {
-        var cdp = _cdp;
-        if (cdp is null || cdp.IsClosed) return;
-
         foreach (var session in _sessions.Values)
         {
             if (_cts.IsCancellationRequested) return;
 
+            var client = session.Client ?? _cdp;
+            if (client is null || client.IsClosed) continue;
+
             try
             {
-                var result = await cdp.SendAsync("Runtime.evaluate",
-                        new { expression = "typeof window.grapple", returnByValue = true },
-                        session.SessionId)
+                var result = await SendPageAsync(session, "Runtime.evaluate",
+                        new { expression = "typeof window.grapple", returnByValue = true })
                     .WaitAsync(TimeSpan.FromMilliseconds(750)).ConfigureAwait(false);
 
                 if (!result.TryGetProperty("result", out var value) ||
@@ -313,6 +558,7 @@ public sealed class InjectionSession : IDisposable
         var type = info.TryGetProperty("type", out var typeElement) ? typeElement.GetString() : null;
         var targetId = info.TryGetProperty("targetId", out var targetElement) ? targetElement.GetString() ?? "" : "";
         var url = info.TryGetProperty("url", out var urlElement) ? urlElement.GetString() ?? "" : "";
+        var title = info.TryGetProperty("title", out var titleElement) ? titleElement.GetString() ?? "" : "";
         var sid = parameters.TryGetProperty("sessionId", out var sidElement) ? sidElement.GetString() ?? "" : "";
         var waiting = parameters.TryGetProperty("waitingForDebugger", out var waitingElement) &&
                       waitingElement.ValueKind == JsonValueKind.True;
@@ -322,6 +568,27 @@ public sealed class InjectionSession : IDisposable
         if (!string.Equals(type, "page", StringComparison.OrdinalIgnoreCase))
         {
             if (waiting) await ResumeAsync(sid).ConfigureAwait(false);
+            return;
+        }
+
+        // CEF's SharedJSContext is the hidden page that creates the visible
+        // browser window. Keeping a debugger session on it makes some CEF
+        // builds show "debugger paused on another tab" in the real window.
+        if (string.Equals(title, "SharedJSContext", StringComparison.OrdinalIgnoreCase))
+        {
+            if (waiting) await ResumeAsync(sid).ConfigureAwait(false);
+            if (_cdp is { IsClosed: false } detachClient)
+            {
+                try
+                {
+                    await detachClient.SendAsync("Target.detachFromTarget", new { sessionId = sid })
+                        .WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // keep the session if this Chromium cannot detach it
+                }
+            }
             return;
         }
 
@@ -488,8 +755,7 @@ public sealed class InjectionSession : IDisposable
 
     private async Task RefreshDocumentStartAsync(PageSession session)
     {
-        var cdp = _cdp;
-        if (cdp is null || cdp.IsClosed) return;
+        if (SessionClient(session) is null) return;
 
         try
         {
@@ -497,8 +763,8 @@ public sealed class InjectionSession : IDisposable
             {
                 try
                 {
-                    await cdp.SendAsync("Page.removeScriptToEvaluateOnNewDocument",
-                            new { identifier = session.ScriptId }, session.SessionId)
+                    await SendPageAsync(session, "Page.removeScriptToEvaluateOnNewDocument",
+                            new { identifier = session.ScriptId })
                         .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
                 }
                 catch
@@ -508,8 +774,21 @@ public sealed class InjectionSession : IDisposable
                 session.ScriptId = null;
             }
 
-            var added = await cdp.SendAsync("Page.addScriptToEvaluateOnNewDocument",
-                    new { source = GuardedBundle }, session.SessionId)
+            // Bindings belong to the current renderer and may disappear after
+            // a cross-document navigation, so restore it before the next page.
+            try
+            {
+                await SendPageAsync(session, "Runtime.addBinding",
+                        new { name = "__grappleDevTools" })
+                    .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // already installed or the context is not ready yet
+            }
+
+            var added = await SendPageAsync(session, "Page.addScriptToEvaluateOnNewDocument",
+                    new { source = GuardedBundle })
                 .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
             if (added.TryGetProperty("identifier", out var identifier))
                 session.ScriptId = identifier.GetString();
@@ -543,8 +822,7 @@ public sealed class InjectionSession : IDisposable
 
     private async Task InjectCurrentDocumentAsync(PageSession session, long? contextId)
     {
-        var cdp = _cdp;
-        if (cdp is null || cdp.IsClosed) return;
+        if (SessionClient(session) is null) return;
 
         // Guard against double execution when the document-start script already
         // ran. A contextId targets the exact new document, not the old one.
@@ -558,7 +836,7 @@ public sealed class InjectionSession : IDisposable
                     ? new { expression, contextId = contextId.Value, returnByValue = true }
                     : new { expression, returnByValue = true };
 
-                var result = await cdp.SendAsync("Runtime.evaluate", args, session.SessionId)
+                var result = await SendPageAsync(session, "Runtime.evaluate", args)
                     .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
 
                 if (result.TryGetProperty("result", out var value) &&
@@ -696,19 +974,17 @@ public sealed class InjectionSession : IDisposable
             PageSession[] sessions;
             lock (_gate) sessions = _sessions.Values.ToArray();
 
-            var cdp = _cdp;
-            if (cdp is null || cdp.IsClosed) return;
-
             foreach (var session in sessions)
             {
+                if (SessionClient(session) is null) continue;
                 try
                 {
-                    await cdp.SendAsync("Runtime.evaluate",
-                        new { expression = _bundle }, session.SessionId).ConfigureAwait(false);
+                    await SendPageAsync(session, "Runtime.evaluate",
+                        new { expression = _bundle }).ConfigureAwait(false);
                     if (_profile.AutoReload)
                     {
-                        await cdp.SendAsync("Page.reload",
-                            new { ignoreCache = false }, session.SessionId).ConfigureAwait(false);
+                        await SendPageAsync(session, "Page.reload",
+                            new { ignoreCache = false }).ConfigureAwait(false);
                     }
                 }
                 catch
@@ -723,6 +999,22 @@ public sealed class InjectionSession : IDisposable
         {
             _log.Warn("hot reload failed: " + ex.Message);
         }
+    }
+
+    private CdpClient? SessionClient(PageSession session)
+    {
+        var client = session.Client ?? _cdp;
+        return client is { IsClosed: false } ? client : null;
+    }
+
+    private Task<JsonElement> SendPageAsync(PageSession session, string method, object? parameters,
+        CancellationToken cancellationToken = default)
+    {
+        var client = SessionClient(session) ??
+                     throw new InvalidOperationException("DevTools connection is not available.");
+        // A page WebSocket has no flat session id; a browser WebSocket does.
+        var sessionId = session.Client is null ? session.SessionId : null;
+        return client.SendAsync(method, parameters, sessionId, cancellationToken);
     }
 
     private static bool MatchesUrl(string url, IEnumerable<string> patterns)
@@ -800,6 +1092,11 @@ public sealed class InjectionSession : IDisposable
         _stopping = true;
         try { _watcher?.Dispose(); } catch { /* ignore */ }
         try { _reloadTimer?.Dispose(); } catch { /* ignore */ }
+        foreach (var session in _sessions.Values)
+        {
+            if (session.Client is null) continue;
+            try { session.Client.Dispose(); } catch { /* ignore */ }
+        }
         try { _cdp?.Dispose(); } catch { /* ignore */ }
         try { _cts.Cancel(); } catch { /* ignore */ }
         try

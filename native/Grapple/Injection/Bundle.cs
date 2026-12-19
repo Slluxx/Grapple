@@ -61,7 +61,7 @@ public static class Bundle
             {
                 f12 = profile.F12,
                 console = profile.Console,
-                match = profile.Match.Count > 0 ? profile.Match : new List<string> { "http://*", "https://*", "file://*" },
+                match = profile.Match.Count > 0 ? profile.Match : new List<string> { "*://*", "about:blank?*" },
                 exclude = profile.Exclude,
             },
             scripts = scripts.Select(s => new { name = s.Name, code = s.Code }).ToList(),

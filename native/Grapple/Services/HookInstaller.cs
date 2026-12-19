@@ -56,6 +56,14 @@ public static class HookInstaller
     {
         var install = profile.InstallDir ?? Path.GetDirectoryName(profile.Exe) ?? "";
         var enabled = profile.Disabled ? "0" : "1";
+        var overrides = string.IsNullOrWhiteSpace(profile.OverridesFile)
+            ? ""
+            : $"overrides={profile.OverridesFile}\r\n";
+        // Some CEF builds ignore --remote-debugging-port and only open their
+        // vendor DevTools UI. The switch is harmless to other CEF versions.
+        var vendor = string.Equals(profile.Type, "cef", StringComparison.OrdinalIgnoreCase)
+            ? "vendor=upc\r\n"
+            : "";
         return
             $"[hook]\r\n" +
             $"host={Paths.Executable}\r\n" +
@@ -63,7 +71,9 @@ public static class HookInstaller
             $"target={profile.Exe}\r\n" +
             $"install={install}\r\n" +
             $"type={profile.Type}\r\n" +
-            $"enabled={enabled}\r\n";
+            $"enabled={enabled}\r\n" +
+            vendor +
+            overrides;
     }
 
     public static void WriteIni(Profile profile)

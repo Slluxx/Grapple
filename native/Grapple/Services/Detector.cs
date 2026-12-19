@@ -41,12 +41,97 @@ public static class Detector
             Verified = verified,
             InstallDir = exeDir,
             AppRoot = electron?.AppRoot,
-            Match = new List<string> { "http://*", "https://*", "file://*" },
+            OverridesFile = FindOverridesFile(exe),
+            Match = new List<string> { "*://*", "about:blank?*" },
         };
+    }
+
+    /// <summary>
+    /// Finds a per-user JSON switch file used by custom CEF wrappers. Many
+    /// wrappers keep their profile in LocalAppData\Vendor\Product and mirror it
+    /// as Product.Grapple when the executable name changes. This is a layout
+    /// search, not an app-name special case.
+    /// </summary>
+    private static string? FindOverridesFile(string exe)
+    {
+        var stem = Path.GetFileNameWithoutExtension(exe);
+        if (string.IsNullOrWhiteSpace(stem)) return null;
+
+        var roots = new[]
+        {
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        };
+
+        foreach (var root in roots.Where(Directory.Exists))
+        {
+            if (FindProfileOverride(root, stem, nested: false) is { } direct)
+                return direct;
+
+            IEnumerable<string> vendors;
+            try { vendors = Directory.EnumerateDirectories(root); }
+            catch { continue; }
+
+            foreach (var vendor in vendors)
+            {
+                if (FindProfileOverride(vendor, stem, nested: true) is { } found)
+                    return found;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? FindProfileOverride(string parent, string stem, bool nested)
+    {
+        try
+        {
+            foreach (var dir in Directory.EnumerateDirectories(parent))
+            {
+                var name = Path.GetFileName(dir);
+                if (!name.Equals(stem, StringComparison.OrdinalIgnoreCase) &&
+                    !name.Equals(stem + ".Grapple", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var normal = Path.Combine(parent, stem, "overrides.json");
+                var grapple = Path.Combine(parent, stem + ".Grapple", "overrides.json");
+                if (name.Equals(stem + ".Grapple", StringComparison.OrdinalIgnoreCase) &&
+                    File.Exists(Path.Combine(dir, "overrides.json")))
+                    return grapple;
+                if (File.Exists(normal) || File.Exists(grapple))
+                    return grapple;
+            }
+        }
+        catch
+        {
+            // ignore inaccessible profile folders
+        }
+
+        // When called with the app-data root, also check direct profiles.
+        if (!nested)
+        {
+            var normal = Path.Combine(parent, stem, "overrides.json");
+            var grapple = Path.Combine(parent, stem + ".Grapple", "overrides.json");
+            if (File.Exists(normal) || File.Exists(grapple)) return grapple;
+        }
+        return null;
     }
 
     private static (string Type, bool Verified) DetectEngine(string exe, string exeDir)
     {
+        // A folder can contain both runtimes: GOG Galaxy uses Qt WebEngine for
+        // its main window and CEF only for the separate notification renderer.
+        // The target executable's import table tells us which runtime that
+        // process actually loads. Fall back to the DLL layout when the import
+        // names are not readable.
+        List<string>? imports = null;
+        try { imports = PeFile.Read(exe).Imports; } catch { /* packed or unusual PE */ }
+        var qtReference = imports?.Contains("qt6webenginecore.dll") == true ||
+                          imports?.Contains("qt5webenginecore.dll") == true;
+        var cefReference = imports?.Contains("libcef.dll") == true;
+        if (qtReference && !cefReference) return (AppTypes.QtWebEngine, true);
+        if (cefReference && !qtReference) return (AppTypes.Cef, true);
+
         // Electron apps never ship libcef.dll or nw.dll. Both use the same
         // Chromium command-line switches as Electron.
         if (HasFile(exeDir, "libcef.dll", 1) ||
@@ -184,16 +269,12 @@ public static class Detector
 
         try
         {
+            // Electron does not require version folders to follow a particular
+            // naming scheme. VS Code, for example, keeps its runtime in a
+            // hashed folder next to the launcher. Check every direct child and
+            // let the resources marker decide.
             foreach (var dir in Directory.GetDirectories(exeDir))
-            {
-                var name = Path.GetFileName(dir);
-                if (name.StartsWith("app-", StringComparison.OrdinalIgnoreCase) ||
-                    name.Equals("current", StringComparison.OrdinalIgnoreCase) ||
-                    (name.Length > 2 && char.IsDigit(name[0]) && name.Contains('.')))
-                {
-                    Push(dir);
-                }
-            }
+                Push(dir);
         }
         catch
         {

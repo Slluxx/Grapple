@@ -17,6 +17,7 @@ use std::process::{Command, Stdio};
 const CREATE_NOWINDOW: u32 = 0x0800_0000;
 const DEBUG_ONLY_THIS_PROCESS: u32 = 0x0000_0002;
 const INFINITE: u32 = 0xFFFF_FFFF;
+const MIRROR_READY: &str = ".grapple-ready";
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -146,7 +147,7 @@ fn run() {
         let port = existing_port(&args).or(inherited_port);
         match port {
             Some(port) => {
-                let image = redirect_inner(&image, &config, child);
+                let image = redirect_inner(&image, &config);
                 launch(image, args, &config, port, false)
             }
             None => launch_disabled(image, args, &config),
@@ -159,7 +160,7 @@ fn run() {
         // process already runs the host and opened the debugging port, so only
         // start this helper (through the hardlink) without spawning a second
         // host.
-        let image = redirect_inner(&image, &config, true);
+        let image = redirect_inner(&image, &config);
         launch(image, args, &config, inherited_port.unwrap_or(0), false);
         return;
     }
@@ -170,7 +171,7 @@ fn run() {
         return;
     }
 
-    let image = redirect_inner(&image, &config, false);
+    let image = redirect_inner(&image, &config);
     launch(image, args, &config, port, true);
 }
 
@@ -183,11 +184,11 @@ fn launch_disabled(image: String, args: String, config: &Config) {
     set_env("GRAPPLE_PORT", "");
     set_env("GRAPPLE_SLUG", &config.slug);
 
-    let image = redirect_inner(&image, config, is_child_process(&args));
+    let image = redirect_inner(&image, config);
     match create_process(&image, &args, &[]) {
         Ok(started) => {
             detach(started.pid);
-            wait_and_exit(started.handle);
+            wait_and_exit(started.handle, None);
         }
         Err(ex) => {
             log(&format!("could not start {image}: {ex}"));
@@ -196,7 +197,7 @@ fn launch_disabled(image: String, args: String, config: &Config) {
     }
 }
 
-fn launch(image: String, args: String, config: &Config, port: u16, spawn_host: bool) {
+fn launch(image: String, mut args: String, config: &Config, port: u16, spawn_host: bool) {
     // If the app already carries a debugging port, attach to that one instead
     // of starting a host for a port the app never opens.
     let mut port = existing_port(&args).unwrap_or(port);
@@ -204,8 +205,8 @@ fn launch(image: String, args: String, config: &Config, port: u16, spawn_host: b
     set_env("GRAPPLE_PORT", &port.to_string());
     set_env("GRAPPLE_SLUG", &config.slug);
 
-    let lower_args = args.to_lowercase();
     let child_process = is_child_process(&args);
+    let lower_args = args.to_lowercase();
     let mut extra: Vec<String> = Vec::new();
 
     if config.kind.eq_ignore_ascii_case("webview2") {
@@ -228,6 +229,28 @@ fn launch(image: String, args: String, config: &Config, port: u16, spawn_host: b
             merged.push_str("--remote-allow-origins=*");
         }
         set_env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", &merged);
+
+        // Some WebView2 apps overwrite AdditionalBrowserArguments when they
+        // create their environment. Edge also reads this launcher switch, so
+        // pass the same values there. It survives apps that ignore the env var.
+        let ours = format!("--remote-debugging-port={port} --remote-allow-origins=*");
+        match find_edge_switch(&args) {
+            Some((start, end, value)) => {
+                let existing_value = value.trim();
+                if !existing_value.to_lowercase().contains("--remote-debugging-port") {
+                    let replacement = format!(
+                        "--edge-webview-switches=\"{} {}\"",
+                        existing_value, ours
+                    );
+                    let mut updated = String::with_capacity(args.len() + replacement.len());
+                    updated.push_str(&args[..start]);
+                    updated.push_str(&replacement);
+                    updated.push_str(&args[end..]);
+                    args = updated;
+                }
+            }
+            None => extra.push(format!("--edge-webview-switches=\"{}\"", ours)),
+        }
     } else if config.kind.eq_ignore_ascii_case("qtwebengine") {
         set_qt_remote_debugging(port);
     } else if !child_process {
@@ -237,18 +260,51 @@ fn launch(image: String, args: String, config: &Config, port: u16, spawn_host: b
         if !lower_args.contains("--remote-allow-origins") {
             extra.push("--remote-allow-origins=*".to_string());
         }
+        // Most CEF apps forward Chromium switches to CefMainArgs, but a few
+        // build their own switch list and only enable DevTools through a
+        // vendor flag. Ubisoft Connect uses this flag and opens its fixed
+        // default port (9222); unknown switches are ignored by other apps.
+        if config.kind.eq_ignore_ascii_case("cef")
+            && config.vendor_flag.as_deref() == Some("upc")
+            && !lower_args.contains("-upc_enable_dev_ui_tools")
+        {
+            extra.push("-upc_enable_dev_ui_tools".to_string());
+        }
     }
+
+    let override_backup = if !child_process {
+        config
+            .overrides
+            .as_deref()
+            .and_then(|path| apply_launch_override(path, port))
+    } else {
+        None
+    };
+
+    // Some CEF apps only open the default 9222 port. Use it as a host fallback
+    // only when it was free before launch, so we never attach to another app
+    // that already owns that port.
+    let fallback_port = if spawn_host
+        && config.kind.eq_ignore_ascii_case("cef")
+        && port != 9222
+        && port_is_free(9222)
+    {
+        Some(9222u16)
+    } else {
+        None
+    };
 
     match create_process(&image, &args, &extra) {
         Ok(started) => {
             detach(started.pid);
             log(&format!("started {} (pid {}, port {port})", image, started.pid));
             if spawn_host {
-                spawn_host_process(&config.host, &config.slug, port);
+                spawn_host_process(&config.host, &config.slug, port, fallback_port);
             }
-            wait_and_exit(started.handle);
+            wait_and_exit(started.handle, override_backup);
         }
         Err(ex) => {
+            restore_launch_override(override_backup);
             log(&format!("could not start {image}: {ex}"));
             launch_plain(image, Some(args));
         }
@@ -279,7 +335,7 @@ fn launch_plain(image: String, args: Option<String>) {
     match create_process(&image, &args, &[]) {
         Ok(started) => {
             detach(started.pid);
-            wait_and_exit(started.handle);
+            wait_and_exit(started.handle, None);
         }
         Err(ex) => {
             log(&format!("could not start {image}: {ex}"));
@@ -293,14 +349,25 @@ struct Started {
     pid: u32,
 }
 
+/// The application root for mirrored CEF trees, otherwise the folder that
+/// contains the executable. Some CEF wrappers use the working directory for
+/// their web assets, so the mirror keeps the original app-root layout and
+/// starts the mirrored executable from that root.
+fn process_directory(image: &str) -> PathBuf {
+    let exe_dir = Path::new(image).parent().unwrap_or_else(|| Path::new("."));
+    if let Some(app_root) = exe_dir.parent() {
+        if app_root.join(MIRROR_READY).is_file() {
+            return app_root.to_path_buf();
+        }
+    }
+    exe_dir.to_path_buf()
+}
+
 fn create_process(image: &str, args: &str, extra: &[String]) -> Result<Started, String> {
     let app = wide_z(image);
     let mut command_line = build_command_line(image, args, extra);
 
-    let dir = Path::new(image)
-        .parent()
-        .map(|value| wide_z(&value.to_string_lossy()))
-        .unwrap_or_else(|| vec![0]);
+    let dir = wide_z(&process_directory(image).to_string_lossy());
 
     let startup = StartupInfoW {
         cb: std::mem::size_of::<StartupInfoW>() as u32,
@@ -382,12 +449,241 @@ fn build_command_line(image: &str, args: &str, extra: &[String]) -> Vec<u16> {
     wide_z(&line)
 }
 
-fn wait_and_exit(handle: isize) {
+struct OverrideBackup {
+    path: PathBuf,
+    original: Option<String>,
+}
+
+/// Adds the current DevTools port to an app's own JSON switch list. Custom CEF
+/// wrappers often expose remote debugging this way instead of forwarding the
+/// standard Chromium switch. The switch prefix is inferred from existing
+/// entries (`nv-foo` -> `nv-remote-debugging-port`), so this is not tied to one
+/// application.
+fn apply_launch_override(path: &str, port: u16) -> Option<OverrideBackup> {
+    let path = PathBuf::from(path);
+    let original = fs::read_to_string(&path).ok();
+    let text = original.clone().unwrap_or_default();
+    let mut switches = parse_switches(&text);
+    // Some wrappers already have a normal profile next to the Grapple one.
+    // Carry its switches over so app settings survive the renamed executable
+    // and so the wrapper's switch prefix can be inferred.
+    for item in source_switches(&path) {
+        if !switches.iter().any(|existing| existing.eq_ignore_ascii_case(&item)) {
+            switches.push(item);
+        }
+    }
+    let prefix = switch_prefix(&switches);
+    let managed = ["remote-debugging-port", "remote-allow-origins"];
+    switches.retain(|item| {
+        let key = item.split('=').next().unwrap_or("").trim().to_lowercase();
+        !managed.iter().any(|name| {
+            key == *name || (key.len() > name.len() && key.ends_with(&format!("-{name}")))
+        })
+    });
+
+    let mut wanted = vec![
+        format!("remote-debugging-port={port}"),
+        "remote-allow-origins=*".to_string(),
+    ];
+    if !prefix.is_empty() {
+        wanted.push(format!("{prefix}remote-debugging-port={port}"));
+        wanted.push(format!("{prefix}remote-allow-origins=*"));
+    }
+    for item in wanted {
+        if !switches.iter().any(|existing| existing.eq_ignore_ascii_case(&item)) {
+            switches.push(item);
+        }
+    }
+
+    let updated = write_switches(&text, &switches);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if fs::write(&path, updated).is_err() {
+        return None;
+    }
+    Some(OverrideBackup { path, original })
+}
+
+fn restore_launch_override(backup: Option<OverrideBackup>) {
+    let Some(backup) = backup else { return };
+    match backup.original {
+        Some(text) => {
+            let _ = fs::write(&backup.path, text);
+        }
+        None => {
+            let _ = fs::remove_file(&backup.path);
+        }
+    }
+}
+
+fn source_switches(path: &Path) -> Vec<String> {
+    let Some(parent) = path.parent() else {
+        return Vec::new();
+    };
+    let Some(name) = parent.file_name().map(|value| value.to_string_lossy().to_string()) else {
+        return Vec::new();
+    };
+    if name.len() <= ".Grapple".len() || !name.to_lowercase().ends_with(".grapple") {
+        return Vec::new();
+    }
+    let source_name = &name[..name.len() - ".Grapple".len()];
+    let source = parent.with_file_name(source_name).join("overrides.json");
+    fs::read_to_string(source)
+        .map(|text| parse_switches(&text))
+        .unwrap_or_default()
+}
+
+fn switch_prefix(switches: &[String]) -> String {
+    for item in switches {
+        let key = item.split('=').next().unwrap_or("").trim().to_lowercase();
+        if let Some(index) = key.find("remote-debugging-port") {
+            if index > 0 && key[..index].ends_with('-') {
+                return key[..index].to_string();
+            }
+        }
+    }
+    for item in switches {
+        let key = item.split('=').next().unwrap_or("").trim().to_lowercase();
+        if let Some(index) = key.find('-') {
+            let prefix = &key[..index + 1];
+            if prefix.len() <= 8 && prefix != "remote-" {
+                return prefix.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn parse_switches(text: &str) -> Vec<String> {
+    let Some((start, end)) = switches_array_range(text) else {
+        return Vec::new();
+    };
+    parse_json_strings(&text[start..end])
+}
+
+fn switches_array_range(text: &str) -> Option<(usize, usize)> {
+    let key = text.find("\"switches\"")?;
+    let after_key = key + "\"switches\"".len();
+    let colon = text[after_key..].find(':')? + after_key;
+    let open = text[colon..].find('[')? + colon;
+    let bytes = text.as_bytes();
+    let mut index = open + 1;
+    let mut in_string = false;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        } else if byte == b']' {
+            return Some((open + 1, index));
+        }
+        index += 1;
+    }
+    None
+}
+
+fn parse_json_strings(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut values = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'"' {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let mut value = String::new();
+        let mut escaped = false;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            index += 1;
+            if escaped {
+                match byte {
+                    b'n' => value.push('\n'),
+                    b'r' => value.push('\r'),
+                    b't' => value.push('\t'),
+                    b'"' => value.push('"'),
+                    b'\\' => value.push('\\'),
+                    b'/' => value.push('/'),
+                    _ => value.push(byte as char),
+                }
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                break;
+            } else {
+                value.push(byte as char);
+            }
+        }
+        values.push(value);
+    }
+    values
+}
+
+fn write_switches(text: &str, switches: &[String]) -> String {
+    let values = switches
+        .iter()
+        .map(|value| json_quote(value))
+        .collect::<Vec<_>>()
+        .join(",");
+    let array = format!("[{values}]");
+    if let Some((start, end)) = switches_array_range(text) {
+        let mut result = String::with_capacity(text.len() + array.len());
+        result.push_str(&text[..start]);
+        result.push_str(&array[1..array.len() - 1]);
+        result.push_str(&text[end..]);
+        return result;
+    }
+
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return format!("{{\"switches\":{array}}}");
+    }
+    if trimmed.ends_with('}') {
+        let prefix = trimmed[..trimmed.len() - 1].trim_end();
+        if prefix == "{" {
+            return format!("{{\"switches\":{array}}}");
+        }
+        return format!("{prefix},\"switches\":{array}}}");
+    }
+    format!("{{\"switches\":{array}}}")
+}
+
+fn json_quote(value: &str) -> String {
+    let mut result = String::with_capacity(value.len() + 2);
+    result.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => result.push_str("\\\""),
+            '\\' => result.push_str("\\\\"),
+            '\n' => result.push_str("\\n"),
+            '\r' => result.push_str("\\r"),
+            '\t' => result.push_str("\\t"),
+            c if (c as u32) < 0x20 => result.push_str(&format!("\\u{:04x}", c as u32)),
+            c => result.push(c),
+        }
+    }
+    result.push('"');
+    result
+}
+
+fn wait_and_exit(handle: isize, restore: Option<OverrideBackup>) {
     unsafe {
         let _ = WaitForSingleObject(handle, INFINITE);
         let mut code = 0u32;
         let _ = GetExitCodeProcess(handle, &mut code);
         let _ = CloseHandle(handle);
+        restore_launch_override(restore);
         std::process::exit(code as i32);
     }
 }
@@ -404,7 +700,7 @@ fn wide_z(value: &str) -> Vec<u16> {
     OsStr::new(value).encode_wide().chain(Some(0)).collect()
 }
 
-fn spawn_host_process(host: &str, slug: &str, port: u16) {
+fn spawn_host_process(host: &str, slug: &str, port: u16, fallback_port: Option<u16>) {
     let mut command = Command::new(host);
     if let Some(dir) = Path::new(host).parent() {
         command.current_dir(dir);
@@ -413,7 +709,11 @@ fn spawn_host_process(host: &str, slug: &str, port: u16) {
         .arg("--host")
         .arg(slug)
         .arg("--port")
-        .arg(port.to_string())
+        .arg(port.to_string());
+    if let Some(fallback) = fallback_port {
+        command.arg("--fallback-port").arg(fallback.to_string());
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -453,21 +753,17 @@ fn same_app(image: &str, config: &Config) -> bool {
     !install.is_empty() && image.to_lowercase().starts_with(&(install.to_lowercase() + "\\"))
 }
 
-fn redirect_inner(image: &str, config: &Config, child: bool) -> String {
-    // Electron starts helper processes from the same executable and needs the
-    // hardlink so they bypass the IFEO entry. CEF's sandbox does not accept a
-    // helper that was wrapped by the hook, so its main process runs from the
-    // hardlink too and all helpers inherit that path naturally. WebView2 and
-    // Qt WebEngine use separate subprocess executables.
+fn redirect_inner(image: &str, config: &Config) -> String {
+    // Electron and CEF start helper processes from the same executable and
+    // need the hardlink so those helpers bypass the IFEO entry. Newer Electron
+    // versions also validate that every process in a sandboxed renderer tree
+    // was started from the same executable path: VS Code fails with
+    // "launch failed, code 57" if the main process keeps the real name while
+    // only its helpers use the hardlink. CEF's sandbox has the same constraint.
+    // WebView2 and Qt WebEngine use separate subprocess executables.
     let electron = config.kind.eq_ignore_ascii_case("electron");
     let cef = config.kind.eq_ignore_ascii_case("cef");
     if !electron && !cef {
-        return image.to_string();
-    }
-    // Keep an Electron main process under its real name; only its helpers get
-    // the hardlink. Some apps launch helpers from the exact same path, so the
-    // child flag matters as much as a different path. CEF always redirects.
-    if electron && !child && normalize(image).eq_ignore_ascii_case(&normalize(&config.target)) {
         return image.to_string();
     }
 
@@ -478,6 +774,19 @@ fn redirect_inner(image: &str, config: &Config, child: bool) -> String {
     };
     if stem.to_lowercase().ends_with(".grapple") {
         return image.to_string();
+    }
+
+    // CEF apps sometimes keep their web assets outside the executable folder
+    // (for example appDir\CEF\App.exe with appDir\www\index.html). The mirror
+    // is the only path we control completely, so use it when those sibling
+    // roots exist. Apps whose web root is inside the exe folder keep the
+    // existing hardlink behavior.
+    let external_roots = if cef { external_web_roots(image) } else { Vec::new() };
+    if !external_roots.is_empty() {
+        if let Some(mirrored) = mirror_inner(image, config) {
+            log(&format!("mirrored {} (external web roots)", mirrored));
+            return mirrored;
+        }
     }
 
     let copy = match path.parent() {
@@ -543,28 +852,62 @@ fn mirror_inner(image: &str, config: &Config) -> Option<String> {
     let stem = Path::new(image).file_stem()?.to_string_lossy().to_string();
     let local = std::env::var("LOCALAPPDATA").ok()?;
     let base = Path::new(&local).join("Grapple").join("links").join(&config.slug);
+    let external_roots = external_web_roots(image);
 
     let metadata = fs::metadata(image).ok()?;
-    let stamp = format!(
+    let mut stamp = format!(
         "{}-{}",
         metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs(),
         metadata.len()
     );
+    for root in &external_roots {
+        stamp.push('_');
+        stamp.push_str(&asset_stamp(root));
+    }
     let mirror = base.join(&stamp);
-    let marker = mirror.join(".ready");
+    let marker = mirror.join(MIRROR_READY);
+
+    // Web assets beside the executable folder mean the app root, not the exe
+    // folder, is the layout that matters. Mirror the whole app root so native
+    // siblings (DLLs, plugins, config, data) keep their original relative
+    // paths. Apps whose assets live inside the exe folder keep the smaller
+    // existing mirror.
+    let app_root = if external_roots.is_empty() { None } else { source_dir.parent() };
+    let (layout_root, target_exe_dir) = match app_root {
+        Some(root) => (root, mirror.join(source_dir.file_name()?)),
+        None => (source_dir, mirror.clone()),
+    };
+
     // The mirror exe needs a different file name. IFEO is keyed by file name,
     // not by folder, so helpers must use the Grapple name to bypass the hook.
-    let mirrored_exe = mirror.join(format!("{stem}.Grapple.exe"));
-    if marker.is_file() && mirrored_exe.is_file() {
+    let mirrored_exe = target_exe_dir.join(format!("{stem}.Grapple.exe"));
+    let roots_ready = external_roots.iter().all(|root| {
+        root.file_name()
+            .map(|name| mirror.join(name).is_dir())
+            .unwrap_or(false)
+    });
+    if marker.is_file() && mirrored_exe.is_file() && roots_ready {
+        alias_executable_config(source_dir, &target_exe_dir, &stem);
         return Some(mirrored_exe.to_string_lossy().to_string());
     }
 
     let _ = fs::remove_dir_all(&mirror);
     fs::create_dir_all(&mirror).ok()?;
-    copy_tree(source_dir, &mirror, 0)?;
+    copy_tree(layout_root, &mirror, 0)?;
+    if app_root.is_none() {
+        for root in &external_roots {
+            let Some(name) = root.file_name() else { continue };
+            let target = mirror.join(name);
+            if !target.exists() {
+                copy_tree(root, &target, 0)?;
+            }
+        }
+    }
+    fs::create_dir_all(&target_exe_dir).ok()?;
     if fs::hard_link(image, &mirrored_exe).is_err() && fs::copy(image, &mirrored_exe).is_err() {
         return None;
     }
+    alias_executable_config(source_dir, &target_exe_dir, &stem);
     let _ = fs::write(&marker, b"1");
 
     // Remove older mirrors best-effort. A running app may still hold one.
@@ -577,6 +920,45 @@ fn mirror_inner(image: &str, config: &Config) -> Option<String> {
     }
 
     Some(mirrored_exe.to_string_lossy().to_string())
+}
+
+/// The renamed executable no longer matches a product config named after the
+/// original exe (for example Resources\NVIDIA App.json). Expose the same config
+/// under the Grapple name so the app keeps its URL, plugin, and dependency
+/// configuration.
+fn alias_executable_config(source_exe_dir: &Path, target_exe_dir: &Path, stem: &str) {
+    let alias_stem = format!("{stem}.Grapple");
+    let candidates = [source_exe_dir.join("Resources"), source_exe_dir.to_path_buf()];
+    for source_dir in candidates {
+        let Ok(entries) = fs::read_dir(&source_dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_stem) = path.file_stem().and_then(|value| value.to_str()) else { continue };
+            if !file_stem.eq_ignore_ascii_case(stem) || file_stem.to_lowercase().ends_with(".grapple") {
+                continue;
+            }
+            let Some(extension) = path.extension().and_then(|value| value.to_str()) else { continue };
+            let relative = source_dir.strip_prefix(source_exe_dir).unwrap_or_else(|_| Path::new(""));
+            let target_dir = if relative.as_os_str().is_empty() {
+                target_exe_dir.to_path_buf()
+            } else {
+                target_exe_dir.join(relative)
+            };
+            let _ = fs::create_dir_all(&target_dir);
+            let target = target_dir.join(format!("{alias_stem}.{extension}"));
+            if target.exists() {
+                continue;
+            }
+            // Use a real copy: the app may rewrite its config, and a hardlink
+            // would then change the installed file too.
+            if fs::copy(&path, &target).is_err() {
+                let _ = fs::hard_link(&path, &target);
+            }
+        }
+    }
 }
 
 fn copy_tree(source: &Path, target: &Path, depth: u32) -> Option<()> {
@@ -606,6 +988,67 @@ fn copy_tree(source: &Path, target: &Path, depth: u32) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// Sibling folders that look like web roots. An app whose exe folder already
+/// contains an index page is treated as self-contained and keeps the normal
+/// hardlink path. Names are not hardcoded: any sibling with an index page is a
+/// candidate.
+fn external_web_roots(image: &str) -> Vec<PathBuf> {
+    let Some(exe_dir) = Path::new(image).parent() else {
+        return Vec::new();
+    };
+    if has_index_page(exe_dir) {
+        return Vec::new();
+    }
+    let Some(parent) = exe_dir.parent() else {
+        return Vec::new();
+    };
+
+    let mut roots = Vec::new();
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            if !is_dir || path == exe_dir || !has_index_page(&path) {
+                continue;
+            }
+            roots.push(path);
+        }
+    }
+    roots.sort_by(|left, right| {
+        left.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+            .cmp(&right.file_name().unwrap_or_default().to_string_lossy().to_lowercase())
+    });
+    roots
+}
+
+fn has_index_page(dir: &Path) -> bool {
+    dir.join("index.html").is_file() || dir.join("index.htm").is_file()
+}
+
+fn asset_stamp(root: &Path) -> String {
+    let asset = ["index.html", "index.htm"]
+        .iter()
+        .map(|name| root.join(name))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| root.to_path_buf());
+    match fs::metadata(asset) {
+        Ok(metadata) => format!(
+            "{}-{}",
+            metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|time| time.as_secs())
+                .unwrap_or(0),
+            metadata.len()
+        ),
+        Err(_) => "0-0".to_string(),
+    }
 }
 
 fn normalize(path: &str) -> String {
@@ -679,6 +1122,32 @@ fn existing_port(args: &str) -> Option<u16> {
     digits[..end].parse::<u16>().ok()
 }
 
+/// Locate an existing `--edge-webview-switches` argument and return the span
+/// covering the value. WebView2 accepts a quoted list of Chromium switches.
+fn find_edge_switch(args: &str) -> Option<(usize, usize, String)> {
+    let lower = args.to_lowercase();
+    let marker = "--edge-webview-switches=";
+    let start = lower.find(marker)?;
+    let value_pos = start + marker.len();
+    if value_pos >= args.len() {
+        return Some((start, value_pos, String::new()));
+    }
+
+    if args.as_bytes()[value_pos] == b'"' {
+        let value_start = value_pos + 1;
+        let value_end = value_start + args[value_start..].find('"')?;
+        Some((start, value_end + 1, args[value_start..value_end].to_string()))
+    } else {
+        let rest = &args[value_pos..];
+        let value_end = value_pos + rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+        Some((start, value_end, args[value_pos..value_end].to_string()))
+    }
+}
+
+fn port_is_free(port: u16) -> bool {
+    TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
 fn free_port() -> Option<u16> {
     let listener = TcpListener::bind("127.0.0.1:0").ok()?;
     let port = listener.local_addr().ok()?.port();
@@ -734,6 +1203,8 @@ struct Config {
     install: String,
     kind: String,
     enabled: bool,
+    overrides: Option<String>,
+    vendor_flag: Option<String>,
 }
 
 impl Config {
@@ -760,6 +1231,14 @@ impl Config {
             .get("enabled")
             .map(|v| !(v.trim() == "0" || v.eq_ignore_ascii_case("false")))
             .unwrap_or(true);
+        let overrides = values
+            .get("overrides")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let vendor_flag = values
+            .get("vendor")
+            .map(|value| value.trim().to_lowercase())
+            .filter(|value| !value.is_empty());
         Some(Config {
             host,
             slug: if slug.is_empty() {
@@ -771,6 +1250,8 @@ impl Config {
             install,
             kind,
             enabled,
+            overrides,
+            vendor_flag,
         })
     }
 }

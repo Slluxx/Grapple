@@ -85,12 +85,18 @@ internal static class Program
     {
         var slug = args.FirstOrDefault();
         int port = 0;
+        int fallbackPort = 0;
         for (var i = 1; i < args.Length - 1; i++)
         {
             if (args[i].Equals("--port", StringComparison.OrdinalIgnoreCase) &&
                 int.TryParse(args[i + 1], out var parsed))
             {
                 port = parsed;
+            }
+            else if (args[i].Equals("--fallback-port", StringComparison.OrdinalIgnoreCase) &&
+                     int.TryParse(args[i + 1], out var parsedFallback))
+            {
+                fallbackPort = parsedFallback;
             }
         }
 
@@ -106,7 +112,8 @@ internal static class Program
 
         try
         {
-            using var session = new InjectionSession(profile, port);
+            using var session = new InjectionSession(profile, port,
+                fallbackPort > 0 && fallbackPort != port ? fallbackPort : null);
             session.RunAttachedAsync().GetAwaiter().GetResult();
             return 0;
         }

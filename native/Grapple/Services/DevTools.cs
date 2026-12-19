@@ -15,6 +15,23 @@ public static class DevTools
             if (string.IsNullOrEmpty(target)) return;
 
             var ws = $"127.0.0.1:{port}/devtools/page/{target}";
+
+            // CEF advertises permessage-deflate but does not reliably relay a
+            // browser DevTools frame stream. Route CEF and Qt frontends through
+            // a relay that negotiates no extensions. WebView2/Electron use the
+            // standard direct DevTools URL.
+            if (!profile.IsElectron && !AppTypes.IsWebView2(profile.Type))
+            {
+                try
+                {
+                    ws = $"127.0.0.1:{DevToolsProxy.GetOrStart($"ws://{ws}")}";
+                }
+                catch
+                {
+                    // fall back to the direct target
+                }
+            }
+
             var url = $"http://127.0.0.1:{port}/devtools/inspector.html?ws={Uri.EscapeDataString(ws)}";
             OpenUrl(url);
         }
@@ -30,6 +47,7 @@ public static class DevTools
         if (list is not { } targets || targets.ValueKind != JsonValueKind.Array) return null;
 
         string? fallback = null;
+        string? blank = null;
         foreach (var target in targets.EnumerateArray())
         {
             var type = target.TryGetProperty("type", out var typeElement) ? typeElement.GetString() : null;
@@ -42,17 +60,21 @@ public static class DevTools
             if (url.StartsWith("devtools://", StringComparison.OrdinalIgnoreCase)) continue;
             fallback ??= id;
 
-            if (profile.Match.Count == 0 || Matches(url, profile.Match))
+            if (profile.Match.Count != 0 && !Matches(url, profile.Match)) continue;
+
+            // CEF apps often expose several about:blank helper targets (menus,
+            // popups). Prefer a real URL when one exists; fall back to the
+            // helper only when the app's main window itself is blank.
+            if (url.StartsWith("about:blank", StringComparison.OrdinalIgnoreCase))
             {
-                if (url.StartsWith("http", StringComparison.OrdinalIgnoreCase) ||
-                    url.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
-                {
-                    return id;
-                }
+                blank ??= id;
+                continue;
             }
+
+            return id;
         }
 
-        return fallback;
+        return blank ?? fallback;
     }
 
     private static bool Matches(string url, IEnumerable<string> patterns)

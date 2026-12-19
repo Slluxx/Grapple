@@ -88,11 +88,13 @@ public static class Injector
             var detected = Detector.Detect(profile.Exe);
             if (!string.Equals(profile.AppRoot, detected.AppRoot, StringComparison.OrdinalIgnoreCase) ||
                 !string.Equals(profile.InstallDir, detected.InstallDir, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(profile.Type, detected.Type, StringComparison.OrdinalIgnoreCase))
+                !string.Equals(profile.Type, detected.Type, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(profile.OverridesFile, detected.OverridesFile, StringComparison.OrdinalIgnoreCase))
             {
                 profile.AppRoot = detected.AppRoot;
                 profile.InstallDir = detected.InstallDir;
                 profile.Type = detected.Type;
+                profile.OverridesFile = detected.OverridesFile;
                 ProfileStore.Save(profile);
             }
         }

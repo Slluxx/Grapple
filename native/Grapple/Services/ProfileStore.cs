@@ -16,6 +16,7 @@ public static class ProfileStore
                 if (profile is not null && !string.IsNullOrWhiteSpace(profile.Exe))
                 {
                     if (string.IsNullOrWhiteSpace(profile.Name)) profile.Name = Path.GetFileName(dir);
+                    UpgradeMatch(profile);
                     result.Add(profile);
                 }
             }
@@ -26,6 +27,28 @@ public static class ProfileStore
         }
 
         return result.OrderBy(p => p.DisplayName, StringComparer.CurrentCultureIgnoreCase).ToList();
+    }
+
+    /// <summary>
+    /// Older profiles only matched http/https/file. Apps such as Ubisoft
+    /// Connect serve their main UI from a private scheme (uplay://), so treat
+    /// any scheme as injectable while keeping the user's explicit filters.
+    /// </summary>
+    private static void UpgradeMatch(Profile profile)
+    {
+        var legacy = new[] { "http://*", "https://*", "file://*" };
+        if (!legacy.All(item => profile.Match.Contains(item))) return;
+
+        var changed = false;
+        foreach (var item in new[] { "*://*", "about:blank?*" })
+        {
+            if (profile.Match.Contains(item)) continue;
+            profile.Match.Add(item);
+            changed = true;
+        }
+
+        if (!changed) return;
+        try { Save(profile); } catch { /* read-only or temporarily locked */ }
     }
 
     public static Profile? Find(string? identifier)
@@ -70,6 +93,7 @@ public static class ProfileStore
         profile.Type = detected.Type;
         profile.InstallDir = detected.InstallDir;
         profile.AppRoot = detected.AppRoot;
+        profile.OverridesFile = detected.OverridesFile;
         profile.Match = detected.Match;
         profile.Exclude = detected.Exclude;
 

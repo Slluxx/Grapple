@@ -31,6 +31,13 @@ public sealed class Profile
     /// <summary>Pre-existing IFEO Debugger value, restored when the hook is removed.</summary>
     public string? PreviousDebugger { get; set; }
 
+    /// <summary>
+    /// Optional JSON switch file used by some CEF wrappers instead of the
+    /// standard Chromium command line. The launch hook inserts the DevTools
+    /// port here before starting the app.
+    /// </summary>
+    public string? OverridesFile { get; set; }
+
     [System.Text.Json.Serialization.JsonIgnore]
     public string ResolvedScriptsDir
     {
@@ -53,6 +60,7 @@ public sealed class DetectedApp
     public bool Verified { get; set; } = true;
     public string InstallDir { get; set; } = "";
     public string? AppRoot { get; set; }
+    public string? OverridesFile { get; set; }
     public List<string> Match { get; set; } = new();
     public List<string> Exclude { get; set; } = new() { "devtools://*", "chrome-extension://*", "about:blank" };
 }
