@@ -116,7 +116,6 @@ You can switch methods at any time from the app card. Your scripts are never tou
 
 ## Where scripts live
 
-Scripts live in LocalAppData, not inside the app's own folder:
 
 ```
 %LOCALAPPDATA%\Grapple\scripts\<app-name>
