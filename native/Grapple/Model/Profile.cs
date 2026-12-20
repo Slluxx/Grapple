@@ -44,7 +44,7 @@ public sealed class Profile
         get
         {
             if (!string.IsNullOrWhiteSpace(ScriptsDir)) return ScriptsDir!;
-            return Grapple.Core.Paths.LocalScriptsDir(Name);
+            return Grapple.Core.Paths.DefaultScriptsDir(Name);
         }
     }
 

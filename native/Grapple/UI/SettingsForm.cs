@@ -58,7 +58,7 @@ public sealed class SettingsForm : Form
         open.Click += (_, _) => OpenFolder(_scripts.Text);
         Controls.Add(open);
 
-        var useDefault = Theme.Button("Use default (next to app)", Theme.Muted, Theme.Background, 150, 22);
+        var useDefault = Theme.Button("Use default (AppData)", Theme.Muted, Theme.Background, 150, 22);
         useDefault.Font = Theme.Ui(8.5f);
         useDefault.Location = new Point(420, 128);
         useDefault.Click += (_, _) => UseDefaultScripts();
@@ -156,19 +156,9 @@ public sealed class SettingsForm : Form
 
     private void UseDefaultScripts()
     {
-        var fallback = Paths.LocalScriptsDir(_profile.Name);
-        var install = _profile.InstallDir ?? Path.GetDirectoryName(_profile.Exe) ?? "";
-        var preferred = Path.Combine(install, "grapple", "scripts");
-        try
-        {
-            Directory.CreateDirectory(preferred);
-            _scripts.Text = preferred;
-        }
-        catch
-        {
-            try { Directory.CreateDirectory(fallback); } catch { /* ignore */ }
-            _scripts.Text = fallback;
-        }
+        var dir = Paths.DefaultScriptsDir(_profile.Name);
+        try { Directory.CreateDirectory(dir); } catch { /* ignore */ }
+        _scripts.Text = dir;
     }
 
     private void BrowseScripts()
@@ -185,7 +175,7 @@ public sealed class SettingsForm : Form
     private void SaveSettings()
     {
         var scripts = _scripts.Text.Trim();
-        if (scripts.Length == 0) scripts = Paths.LocalScriptsDir(_profile.Name);
+        if (scripts.Length == 0) scripts = Paths.DefaultScriptsDir(_profile.Name);
 
         try
         {

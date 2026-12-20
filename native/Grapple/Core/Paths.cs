@@ -2,7 +2,7 @@ using System.Text.RegularExpressions;
 
 namespace Grapple.Core;
 
-/// <summary>Every path Grapple uses. State stays in LocalAppData; the hook lives in ProgramData.</summary>
+/// <summary>Every path Grapple uses. Profiles, logs, and scripts stay in LocalAppData; the hook lives in ProgramData.</summary>
 public static class Paths
 {
     public static string DataDir => Ensure(Path.Combine(
@@ -20,7 +20,13 @@ public static class Paths
 
     public static string LogPath(string slug) => Path.Combine(ProfileDir(slug), "grapple.log");
 
-    public static string LocalScriptsDir(string slug) => Path.Combine(ProfileDir(slug), "scripts");
+    /// <summary>All default scripts live here, separate from the profile data.</summary>
+    public static string ScriptsRoot => Ensure(Path.Combine(DataDir, "scripts"));
+
+    public static string DefaultScriptsDir(string slug) => Path.Combine(ScriptsRoot, slug);
+
+    /// <summary>Old LocalAppData fallback, kept for migration.</summary>
+    public static string LegacyLocalScriptsDir(string slug) => Path.Combine(ProfileDir(slug), "scripts");
 
     /// <summary>Machine-wide folder for the tiny launch hook (written with one UAC prompt).</summary>
     public static string ProgramDataDir => Path.Combine(

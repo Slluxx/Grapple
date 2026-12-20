@@ -17,6 +17,7 @@ public static class ProfileStore
                 {
                     if (string.IsNullOrWhiteSpace(profile.Name)) profile.Name = Path.GetFileName(dir);
                     UpgradeMatch(profile);
+                    UpgradeScriptsDir(profile);
                     result.Add(profile);
                 }
             }
@@ -49,6 +50,105 @@ public static class ProfileStore
 
         if (!changed) return;
         try { Save(profile); } catch { /* read-only or temporarily locked */ }
+    }
+
+    /// <summary>
+    /// Default scripts always live in LocalAppData. Older profiles pointed at
+    /// a "grapple" folder inside or beside the app; move those scripts once and
+    /// leave genuinely custom folders alone.
+    /// </summary>
+    private static void UpgradeScriptsDir(Profile profile)
+    {
+        var target = Paths.DefaultScriptsDir(profile.Name);
+        if (string.IsNullOrWhiteSpace(profile.ScriptsDir))
+        {
+            profile.ScriptsDir = target;
+            try { Save(profile); } catch { /* read-only or temporarily locked */ }
+            return;
+        }
+
+        if (SamePath(profile.ScriptsDir, target)) return;
+        if (!IsLegacyScriptsDir(profile.Name, profile.ScriptsDir)) return;
+        if (!MigrateScripts(profile.ScriptsDir, target)) return;
+
+        profile.ScriptsDir = target;
+        try { Save(profile); } catch { /* read-only or temporarily locked */ }
+    }
+
+    private static bool IsLegacyScriptsDir(string slug, string scriptsDir)
+    {
+        if (SamePath(scriptsDir, Paths.LegacyLocalScriptsDir(slug))) return true;
+
+        var parent = Directory.GetParent(scriptsDir)?.Name;
+        return parent is not null &&
+               (parent.Equals("grapple", StringComparison.OrdinalIgnoreCase) ||
+                parent.StartsWith("grapple-", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool MigrateScripts(string source, string target)
+    {
+        try
+        {
+            if (!Directory.Exists(source)) return true;
+            Directory.CreateDirectory(target);
+
+            var complete = true;
+            foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+            {
+                var relative = Path.GetRelativePath(source, file);
+                var destination = Path.Combine(target, relative);
+                var parent = Path.GetDirectoryName(destination);
+                if (!string.IsNullOrWhiteSpace(parent)) Directory.CreateDirectory(parent);
+                if (File.Exists(destination)) continue;
+
+                try { File.Copy(file, destination); }
+                catch { complete = false; }
+            }
+
+            if (!complete) return false;
+
+            // The copy is complete, so the profile can switch even when an
+            // app folder under Program Files does not allow deleting the old
+            // files. Cleanup is best-effort.
+            try { Directory.Delete(source, recursive: true); } catch { /* keep old duplicate */ }
+            try
+            {
+                var oldParent = Directory.GetParent(source)?.FullName;
+                if (oldParent is not null &&
+                    (Path.GetFileName(oldParent).Equals("grapple", StringComparison.OrdinalIgnoreCase) ||
+                     Path.GetFileName(oldParent).StartsWith("grapple-", StringComparison.OrdinalIgnoreCase)) &&
+                    !Directory.EnumerateFileSystemEntries(oldParent).Any())
+                {
+                    Directory.Delete(oldParent);
+                }
+            }
+            catch
+            {
+                // ignore
+            }
+            return true;
+        }
+        catch
+        {
+            // Keep the old folder and config path when migration cannot run.
+            return false;
+        }
+    }
+
+    private static bool SamePath(string? left, string? right)
+    {
+        if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right)) return false;
+        try
+        {
+            return string.Equals(
+                Path.GetFullPath(left).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                Path.GetFullPath(right).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public static Profile? Find(string? identifier)
@@ -84,7 +184,7 @@ public static class ProfileStore
         var profile = existing ?? new Profile
         {
             Name = slug,
-            ScriptsDir = ChooseScriptsDir(slug, detected.InstallDir),
+            ScriptsDir = Paths.DefaultScriptsDir(slug),
         };
 
         profile.Name = existing?.Name ?? slug;
@@ -100,24 +200,6 @@ public static class ProfileStore
         Directory.CreateDirectory(Paths.ProfileDir(profile.Name));
         Save(profile);
         return profile;
-    }
-
-    /// <summary>Prefer a scripts folder inside the app's own folder, fall back to LocalAppData.</summary>
-    private static string ChooseScriptsDir(string slug, string installDir)
-    {
-        try
-        {
-            var dir = Path.Combine(installDir, "grapple", "scripts");
-            Directory.CreateDirectory(dir);
-            var probe = Path.Combine(dir, ".write-test");
-            File.WriteAllText(probe, "ok");
-            File.Delete(probe);
-            return dir;
-        }
-        catch
-        {
-            return Paths.LocalScriptsDir(slug);
-        }
     }
 
     public static void SeedScripts(Profile profile)
@@ -151,7 +233,10 @@ public static class ProfileStore
                 {
                     Directory.Delete(scriptsFull, recursive: true);
                     var parent = Directory.GetParent(scriptsFull)?.FullName;
-                    if (parent is not null && Path.GetFileName(parent).Equals("grapple", StringComparison.OrdinalIgnoreCase) &&
+                    if (parent is not null &&
+                        (Path.GetFileName(parent).Equals("grapple", StringComparison.OrdinalIgnoreCase) ||
+                         Path.GetFileName(parent).StartsWith("grapple-", StringComparison.OrdinalIgnoreCase) ||
+                         SamePath(parent, Paths.ScriptsRoot)) &&
                         !Directory.EnumerateFileSystemEntries(parent).Any())
                     {
                         Directory.Delete(parent);

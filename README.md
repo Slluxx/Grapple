@@ -116,17 +116,17 @@ You can switch methods at any time from the app card. Your scripts are never tou
 
 ## Where scripts live
 
-By default, scripts live next to the app:
+Scripts live in LocalAppData, not inside the app's own folder:
 
 ```
-<app folder>\grapple\scripts
+%LOCALAPPDATA%\Grapple\scripts\<app-name>
 ```
 
-If that folder is not writable (for example under `C:\Program Files`), Grapple uses:
-
-```
-%LOCALAPPDATA%\Grapple\apps\<app-name>\scripts
-```
+That keeps the app folder untouched and makes every app follow the same layout.
+Existing scripts in an old app-local folder (for example
+`<app folder>\grapple\scripts`) are copied there automatically on first run. The
+old folder is removed when Windows permits. A custom folder chosen in settings is
+left alone.
 
 Choose another folder per app in **App settings → Scripts folder**. Every `.js`,
 `.cjs`, and `.mjs` file in the folder is loaded. Saving a file hot-reloads it.
@@ -270,7 +270,7 @@ Open the menu on an app card and choose **App settings**.
 
 | Setting | Meaning |
 | --- | --- |
-| Scripts folder | Where this app's `.js` files live |
+| Scripts folder | Where this app's `.js` files live. Defaults to LocalAppData. |
 | Run on these pages | URL patterns (one per line, `*` matches anything) |
 | Skip these pages | URL patterns to ignore (ads, updater windows, …) |
 | F12 opens DevTools | Bind F12 inside the page |
@@ -356,7 +356,8 @@ Grapple stores its data here:
       state.json                 current port, pages, injection state
       grapple.log                per-app log
       hook.ini                   launch-hook settings
-      scripts\                   fallback scripts folder
+  scripts\
+    discord\                   this app's scripts (default)
 ```
 
 The exe can also be used from scripts:
