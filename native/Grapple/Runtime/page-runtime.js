@@ -419,7 +419,19 @@
     return null;
   }
 
+  function vueAsNode(value) {
+    if (typeof value === "string") {
+      try {
+        return document.querySelector(value);
+      } catch (e) {
+        return null;
+      }
+    }
+    return value || null;
+  }
+
   function vueComponentOf(node) {
+    node = vueAsNode(node);
     if (!node) return null;
     var current = node;
     while (current) {
@@ -435,20 +447,576 @@
     return null;
   }
 
+  function vueRoots() {
+    var roots = [];
+    var apps = vueApps();
+    for (var i = 0; i < apps.length; i++) {
+      var root = vueAppRoot(apps[i]);
+      if (root && roots.indexOf(root) === -1) roots.push(root);
+    }
+    return roots;
+  }
+
+  function vueComponentName(vm) {
+    if (!vm) return "";
+    var type = vm.type;
+    var name = "";
+    if (typeof type === "string") name = type;
+    else if (type) name = type.__name || type.name || type.displayName || "";
+    if (!name && type && type.__file) {
+      name = String(type.__file)
+        .replace(/^.*[\\/]/, "")
+        .replace(/\.[^.]+$/, "");
+    }
+    if (!name && type && type.__scopeId) {
+      name = String(type.__scopeId).replace(/^data-v-/, "Scope ");
+    }
+    if (!name) name = "Anonymous#" + vm.uid;
+    return name;
+  }
+
+  function vueChain(vm) {
+    var out = [];
+    for (var current = vm; current; current = current.parent) out.push(current);
+    return out;
+  }
+
+  function vuePath(vm) {
+    var chain = vueChain(vm);
+    var names = [];
+    for (var i = chain.length - 1; i >= 0; i--) {
+      names.push(vueComponentName(chain[i]));
+    }
+    return names.join(" > ");
+  }
+
+  function vueMatch(vm, matcher) {
+    if (matcher == null) return true;
+    if (typeof matcher === "function") return !!matcher(vm);
+    var needle = String(matcher).toLowerCase();
+    if (!needle) return true;
+    if (vueComponentName(vm).toLowerCase().indexOf(needle) !== -1) return true;
+    var file = vm && vm.type && vm.type.__file;
+    return !!(file && String(file).toLowerCase().indexOf(needle) !== -1);
+  }
+
+  function vueChildren(vm) {
+    var out = [];
+    if (!vm || !vm.subTree) return out;
+    var visit = function (vnode) {
+      if (!vnode || typeof vnode !== "object") return;
+      if (vnode.component) {
+        out.push(vnode.component);
+        return;
+      }
+      var children = vnodeChildren(vnode);
+      for (var i = 0; i < children.length; i++) visit(children[i]);
+    };
+    visit(vm.subTree);
+    return out;
+  }
+
+  function vueComponents(vm) {
+    var out = [];
+    var seen = new Set();
+    var visit = function (current) {
+      if (!current || seen.has(current)) return;
+      seen.add(current);
+      out.push(current);
+      var children = vueChildren(current);
+      for (var i = 0; i < children.length; i++) visit(children[i]);
+    };
+    if (vm) {
+      visit(vm);
+    } else {
+      var roots = vueRoots();
+      for (var i = 0; i < roots.length; i++) visit(roots[i]);
+    }
+    return out;
+  }
+
+  function vueFind(matcher) {
+    var all = vueComponents();
+    if (matcher == null) return all;
+    var out = [];
+    for (var i = 0; i < all.length; i++) {
+      if (vueMatch(all[i], matcher)) out.push(all[i]);
+    }
+    return out;
+  }
+
+  function vueFindOne(matcher) {
+    return vueFind(matcher)[0] || null;
+  }
+
+  function vueClosest(node, matcher) {
+    var vm = vueComponentOf(node);
+    while (vm) {
+      if (vueMatch(vm, matcher)) return vm;
+      vm = vm.parent;
+    }
+    return null;
+  }
+
+  function vueUp(vm, matcher) {
+    var current = vm && vm.parent;
+    while (current) {
+      if (!matcher || vueMatch(current, matcher)) return current;
+      current = current.parent;
+    }
+    return null;
+  }
+
+  function vueProps(vm) {
+    return (vm && vm.props) || {};
+  }
+
+  function vueState(vm) {
+    var out = {};
+    var add = function (source) {
+      if (!source) return;
+      var keys = Object.keys(source);
+      for (var i = 0; i < keys.length; i++) {
+        var key = keys[i];
+        if (key.charAt(0) === "_") continue;
+        var value = source[key];
+        if (typeof value !== "function") out[key] = value;
+      }
+    };
+    add(vm && vm.setupState);
+    add(vm && vm.data);
+    return out;
+  }
+
+  function vueMethods(vm) {
+    var out = {};
+    var add = function (source) {
+      if (!source) return;
+      var keys = Object.keys(source);
+      for (var i = 0; i < keys.length; i++) {
+        var key = keys[i];
+        if (key.charAt(0) === "_" || key.charAt(0) === "$") continue;
+        if (typeof source[key] === "function" && !out[key]) out[key] = source[key];
+      }
+    };
+    add(vm && vm.setupState);
+    add(vm && vm.ctx);
+    add(vm && vm.exposed);
+    if (vm && vm.type && vm.type.methods) add(vm.type.methods);
+    return out;
+  }
+
+  function vueGetOne(vm, key) {
+    if (!vm) return undefined;
+    var proxy = vm.proxy;
+    if (proxy && key in proxy) return proxy[key];
+    var sources = [vm.setupState, vm.data, vm.props, vm.ctx];
+    for (var i = 0; i < sources.length; i++) {
+      if (sources[i] && key in sources[i]) return sources[i][key];
+    }
+    return undefined;
+  }
+
+  function vueGet(vm, path) {
+    if (!vm) return undefined;
+    var parts = String(path).split(".");
+    var value = vueGetOne(vm, parts[0]);
+    for (var i = 1; i < parts.length; i++) {
+      if (value == null) return undefined;
+      value = value[parts[i]];
+    }
+    return value;
+  }
+
+  function vueSet(vm, path, value) {
+    if (!vm) return value;
+    var parts = String(path).split(".");
+    if (parts.length > 1) {
+      var parent = vueGet(vm, parts.slice(0, -1).join("."));
+      if (parent && typeof parent === "object") {
+        parent[parts[parts.length - 1]] = value;
+      }
+      return value;
+    }
+    var key = parts[0];
+    if (vm.setupState && key in vm.setupState) {
+      vm.setupState[key] = value;
+      return value;
+    }
+    if (vm.data && key in vm.data) {
+      vm.data[key] = value;
+      return value;
+    }
+    if (vm.proxy) {
+      vm.proxy[key] = value;
+      return value;
+    }
+    if (vm.ctx) {
+      vm.ctx[key] = value;
+      return value;
+    }
+    if (vm.props) vm.props[key] = value;
+    return value;
+  }
+
+  function vueWatch(vm, source, callback, options) {
+    if (!vm) throw new Error("[grapple.vue] watch: no component");
+    if (typeof source === "string") {
+      source = function () {
+        return vueGet(vm, source);
+      };
+    }
+    var proxy = vm.proxy;
+    var watcher = proxy && proxy.$watch;
+    if (typeof watcher !== "function" && vm.ctx) watcher = vm.ctx.$watch;
+    if (typeof watcher !== "function") {
+      throw new Error("[grapple.vue] watch: this component has no $watch");
+    }
+    return watcher.call(proxy || vm.ctx, source, callback, options);
+  }
+
+  function vueNextTick(vm) {
+    var proxy = vm && vm.proxy;
+    if (proxy && typeof proxy.$nextTick === "function") return proxy.$nextTick();
+    return Promise.resolve();
+  }
+
+  function vueGlobal(vm) {
+    var appContext = vm && vm.appContext;
+    return (appContext && appContext.config && appContext.config.globalProperties) || {};
+  }
+
+  function vueRouter(vm) {
+    var global = vueGlobal(vm);
+    return global.$router || (vm && vm.proxy && vm.proxy.$router) || null;
+  }
+
+  function vueStore(vm) {
+    var global = vueGlobal(vm);
+    return global.$store || (vm && vm.proxy && vm.proxy.$store) || null;
+  }
+
+  function vuePinia(vm) {
+    var global = vueGlobal(vm);
+    return global.$pinia || (vm && vm.proxy && vm.proxy.$pinia) || null;
+  }
+
+  function vueProvides(vm) {
+    return (vm && vm.provides) || (vm && vm.appContext && vm.appContext.provides) || {};
+  }
+
+  function vueInject(vm, key) {
+    var provides = vueProvides(vm);
+    if (key in provides) return provides[key];
+    if (typeof key === "string") {
+      var symbols = Object.getOwnPropertySymbols(provides);
+      for (var i = 0; i < symbols.length; i++) {
+        var symbol = symbols[i];
+        if (String(symbol.description || symbol) === key) return provides[symbol];
+      }
+    }
+    return undefined;
+  }
+
+  function vueEventProp(name) {
+    var text = String(name);
+    if (/^on[A-Z:]/.test(text)) return text;
+    return "on" + text.charAt(0).toUpperCase() + text.slice(1);
+  }
+
+  function vueEventName(prop) {
+    var text = String(prop);
+    if (text.slice(0, 2) !== "on") return text;
+    var name = text.slice(2);
+    return name.charAt(0).toLowerCase() + name.slice(1);
+  }
+
+  function vueAddListener(out, name, value) {
+    if (Array.isArray(value)) {
+      for (var i = 0; i < value.length; i++) vueAddListener(out, name, value[i]);
+      return;
+    }
+    if (typeof value !== "function") return;
+    if (!out[name]) out[name] = [];
+    if (out[name].indexOf(value) === -1) out[name].push(value);
+  }
+
+  function vueListeners(target) {
+    var out = {};
+    if (!target) return out;
+    if (target._vei) {
+      var types = Object.keys(target._vei);
+      for (var i = 0; i < types.length; i++) {
+        var invoker = target._vei[types[i]];
+        if (invoker && invoker.value) vueAddListener(out, types[i], invoker.value);
+      }
+    }
+    var vnodes = [];
+    if (target.__v_isVNode) vnodes = [target];
+    else if (target.vnode) vnodes = [target.vnode];
+    else vnodes = vueVNodePath(target);
+    for (var j = 0; j < vnodes.length; j++) {
+      var props = vnodes[j] && vnodes[j].props;
+      if (!props) continue;
+      var keys = Object.keys(props);
+      for (var k = 0; k < keys.length; k++) {
+        if (/^on[A-Z:]/.test(keys[k])) {
+          vueAddListener(out, vueEventName(keys[k]), props[keys[k]]);
+        }
+      }
+    }
+    return out;
+  }
+
+  function findVNodePath(vnode, node, depth, path, seen) {
+    if (!vnode || typeof vnode !== "object" || (depth || 0) > 200) return false;
+    if (!vnodeContains(vnode, node)) return false;
+    if (seen.has(vnode)) return false;
+    seen.add(vnode);
+    if (seen.size > 20000) return false;
+    path.push(vnode);
+    if (
+      vnode.component &&
+      findVNodePath(vnode.component.subTree, node, (depth || 0) + 1, path, seen)
+    ) {
+      return true;
+    }
+    var children = vnodeChildren(vnode);
+    for (var i = 0; i < children.length; i++) {
+      if (findVNodePath(children[i], node, (depth || 0) + 1, path, seen)) return true;
+    }
+    if (vnode.el === node) return true;
+    path.pop();
+    return false;
+  }
+
+  function vueVNodePath(node) {
+    node = vueAsNode(node);
+    if (!node) return [];
+    var roots = vueRoots();
+    for (var i = 0; i < roots.length; i++) {
+      var root = roots[i];
+      if (!root || !root.subTree) continue;
+      var path = [];
+      if (findVNodePath(root.subTree, node, 0, path, new Set())) return path;
+    }
+    return [];
+  }
+
+  function vueVNodeOf(node) {
+    var path = vueVNodePath(node);
+    return path.length ? path[path.length - 1] : null;
+  }
+
+  function findVNodeProp(target, prop) {
+    if (!target) return null;
+    var matches = function (value) {
+      return typeof value === "function" || Array.isArray(value);
+    };
+    if (target.__v_isVNode) {
+      return target.props && matches(target.props[prop]) ? target : null;
+    }
+    if (target.vnode) {
+      var own = target.vnode;
+      if (own.props && matches(own.props[prop])) return own;
+    }
+    var path = vueVNodePath(target);
+    for (var i = path.length - 1; i >= 0; i--) {
+      var vnode = path[i];
+      if (vnode.props && matches(vnode.props[prop])) return vnode;
+    }
+    return null;
+  }
+
+  function vueHookValue(value, hooks) {
+    if (Array.isArray(value)) {
+      var out = [];
+      for (var i = 0; i < value.length; i++) out.push(vueMakeHook(value[i], hooks));
+      return out;
+    }
+    return vueMakeHook(value, hooks);
+  }
+
+  function vueMakeHook(original, hooks) {
+    hooks = hooks || {};
+    if (typeof hooks === "function") hooks = { after: hooks };
+    var wrapped = function () {
+      var args = Array.prototype.slice.call(arguments);
+      if (hooks.before) {
+        var skipped = hooks.before.call(this, args, this);
+        if (skipped === false) return undefined;
+      }
+      var result;
+      try {
+        result = original.apply(this, args);
+      } catch (error) {
+        if (hooks.error) hooks.error.call(this, error, args, this);
+        throw error;
+      }
+      if (result && typeof result.then === "function") {
+        var self = this;
+        return result.then(
+          function (value) {
+            if (hooks.after) {
+              var replacement = hooks.after.call(self, value, args, self);
+              if (replacement !== undefined) return replacement;
+            }
+            return value;
+          },
+          function (error) {
+            if (hooks.error) hooks.error.call(self, error, args, self);
+            throw error;
+          }
+        );
+      }
+      if (hooks.after) {
+        var replacement = hooks.after.call(this, result, args, this);
+        if (replacement !== undefined) return replacement;
+      }
+      return result;
+    };
+    wrapped.__grappleOriginal = original;
+    return wrapped;
+  }
+
+  function vueHook(target, name, hooks) {
+    if (!target) throw new Error("[grapple.vue] hook: no target");
+    var original = target[name];
+    if (typeof original !== "function") {
+      throw new Error("[grapple.vue] hook: " + name + " is not a function");
+    }
+    var wrapped = vueMakeHook(original, hooks);
+    target[name] = wrapped;
+    return function () {
+      if (target[name] === wrapped) target[name] = original;
+    };
+  }
+
+  function vueHookMethod(vm, name, hooks) {
+    var sources = [vm && vm.setupState, vm && vm.ctx, vm && vm.exposed, vm && vm.data];
+    for (var i = 0; i < sources.length; i++) {
+      if (sources[i] && typeof sources[i][name] === "function") {
+        return vueHook(sources[i], name, hooks);
+      }
+    }
+    if (vm && vm.type && vm.type.methods && typeof vm.type.methods[name] === "function") {
+      return vueHook(vm.type.methods, name, hooks);
+    }
+    if (vm && vm.proxy && typeof vm.proxy[name] === "function") {
+      return vueHook(vm.proxy, name, hooks);
+    }
+    throw new Error("[grapple.vue] hookMethod: " + name + " not found");
+  }
+
+  function vueHookProp(target, prop, hooks) {
+    var vnode = findVNodeProp(target, prop);
+    if (!vnode) throw new Error("[grapple.vue] hookProp: " + prop + " not found");
+    var original = vnode.props[prop];
+    var wrapped = vueHookValue(original, hooks);
+    vnode.props[prop] = wrapped;
+    return function () {
+      if (vnode.props[prop] === wrapped) vnode.props[prop] = original;
+    };
+  }
+
+  function vueHookEvent(target, event, hooks) {
+    var prop = vueEventProp(event);
+    var type = vueEventName(prop);
+    if (target && target._vei && target._vei[type] && target._vei[type].value) {
+      var invoker = target._vei[type];
+      var original = invoker.value;
+      var wrapped = vueHookValue(original, hooks);
+      invoker.value = wrapped;
+      return function () {
+        if (invoker.value === wrapped) invoker.value = original;
+      };
+    }
+    return vueHookProp(target, prop, hooks);
+  }
+
+  function vueOwnerOf(node, event) {
+    var prop = vueEventProp(event);
+    var vm = vueComponentOf(node);
+    while (vm) {
+      var props = vm.vnode && vm.vnode.props;
+      if (props && (typeof props[prop] === "function" || Array.isArray(props[prop]))) {
+        return vm;
+      }
+      vm = vm.parent;
+    }
+    return null;
+  }
+
+  function vueDescribe(vm) {
+    return {
+      uid: vm.uid,
+      name: vueComponentName(vm),
+      path: vuePath(vm),
+      props: Object.keys(vm.props || {}),
+      state: Object.keys(vueState(vm)),
+      methods: Object.keys(vueMethods(vm)),
+      listeners: Object.keys(vueListeners(vm)),
+      parent: vm.parent ? vueComponentName(vm.parent) : null,
+    };
+  }
+
+  function vueInspect(target) {
+    var vm = target && target.vnode ? target : vueComponentOf(target);
+    if (!vm) {
+      log("[vue] no component found");
+      return null;
+    }
+    var chain = vueChain(vm);
+    var rows = [];
+    for (var i = chain.length - 1; i >= 0; i--) rows.push(vueDescribe(chain[i]));
+    if (console.table) console.table(rows);
+    else console.log(rows);
+    console.log("[grapple.vue] component:", vm);
+    return vm;
+  }
+
   var vue = {
     apps: vueApps,
     app: function () {
       return vueApps()[0] || null;
     },
-    componentOf: vueComponentOf,
+    roots: vueRoots,
     root: function () {
-      var apps = vueApps();
-      for (var i = 0; i < apps.length; i++) {
-        var root = vueAppRoot(apps[i]);
-        if (root) return root;
-      }
-      return null;
+      return vueRoots()[0] || null;
     },
+    componentOf: vueComponentOf,
+    closest: vueClosest,
+    up: vueUp,
+    chain: vueChain,
+    path: vuePath,
+    name: vueComponentName,
+    find: vueFind,
+    findOne: vueFindOne,
+    children: vueChildren,
+    components: vueComponents,
+    props: vueProps,
+    state: vueState,
+    methods: vueMethods,
+    listeners: vueListeners,
+    get: vueGet,
+    set: vueSet,
+    watch: vueWatch,
+    nextTick: vueNextTick,
+    hook: vueHook,
+    hookMethod: vueHookMethod,
+    hookProp: vueHookProp,
+    hookEvent: vueHookEvent,
+    ownerOf: vueOwnerOf,
+    vnodeOf: vueVNodeOf,
+    vnodePath: vueVNodePath,
+    describe: vueDescribe,
+    inspect: vueInspect,
+    router: vueRouter,
+    store: vueStore,
+    pinia: vuePinia,
+    global: vueGlobal,
+    provides: vueProvides,
+    inject: vueInject,
   };
 
   /* ------------------------------------------------------------------ */

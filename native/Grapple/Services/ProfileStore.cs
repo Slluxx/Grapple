@@ -277,7 +277,9 @@ public static class ProfileStore
         //   grapple.css(`.some-class { outline: 2px solid #7c5cff !important; }`);
         //   grapple.when("button.settings", (button) => grapple.log("found", button));
         //   grapple.react.onCommit(fn)        React apps
-        //   grapple.vue.app()                 Vue apps
+        //   grapple.vue.find(name|fn)         Vue component search
+        //   grapple.vue.inspect(el)           Vue component ancestry
+        //   grapple.vue.hookMethod(vm, name)  patch a Vue method
         //
         // F12 opens DevTools for the focused page.
         """;
@@ -302,7 +304,7 @@ public static class ProfileStore
           grapple.qa(sel)          all matches as an array
           grapple.when(sel, fn)    wait for the first match, once
           grapple.react.*          React fiber access (roots, find, onCommit, propsOf)
-          grapple.vue.*            Vue app access (app, root, componentOf)
+          grapple.vue.*            Vue component search, state, hooks, listeners
           grapple.log(...)         write to the page console
           grapple.devtools()       open DevTools
 
