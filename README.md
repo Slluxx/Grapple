@@ -45,6 +45,11 @@ launcher and browser/UI executable, add the executable that contains the web pag
 - **Hot reload** — save a script and it is applied to the running app.
 - **DevTools** — press **F12** inside the app, or use the app card.
 - **No Node.js, daemon, or extra console window.** One hidden host per running app.
+- **Script manager** - enable or disable each script, read its metadata, and see the last error without leaving the app.
+- **Pages and logs** - see every live page, open the right DevTools target, reload one page, reload everything, and read the app log.
+- **Safe mode** - temporarily run the runtime with no user scripts, so a bad script cannot keep an app broken.
+- **Shared state** - `grapple.storage` survives reloads and is shared by every page in the app; `grapple.bus` sends events between pages.
+- **Backups** - export/import apps, scripts, and shared storage as one zip; removing an app keeps a timestamped backup.
 
 ---
 
@@ -127,14 +132,70 @@ Existing scripts in an old app-local folder (for example
 old folder is removed when Windows permits. A custom folder chosen in settings is
 left alone.
 
-Choose another folder per app in **App settings → Scripts folder**. Every `.js`,
-`.cjs`, and `.mjs` file in the folder is loaded. Saving a file hot-reloads it.
+Choose another folder per app in **App settings → Scripts folder**. Every `.js`, `.cjs`, `.mjs`, and `.css` file in the folder and its subfolders is
+loaded. JavaScript runs in order (`@order`), can be limited to URLs (`@match` /
+`@exclude`), and can choose when it starts (`@run-at`). CSS is injected as a style
+element with the same URL filtering. Saving a file hot-reloads the app.
+
+A script does not need metadata. Dropping a plain `.js` file into the folder still
+works and runs on every matching page. Add a header when needed:
+
+```js
+// ==Grapple==
+// @name       Compact Discord
+// @match      https://discord.com/*
+// @exclude    https://discord.com/login
+// @run-at     document-start
+// @order      100
+// @enabled    true
+// ==/Grapple==
+```
+
+| Header | Meaning |
+| --- | --- |
+| `@name` | Display name in the manager. Defaults to the file name. |
+| `@description` | Optional note shown by tooling. |
+| `@match` | URL glob. Repeatable, or comma-separate values. Empty means every page. |
+| `@exclude` | URL glob to skip. Repeatable. |
+| `@run-at` | `document-start`, `document-end`, `document-idle`, or `load`. |
+| `@order` | Sort order; lower runs first. Defaults to `100`. |
+| `@enabled` | `false` starts disabled. Can be overridden in the manager. |
+| `@module` | `true` marks the file as a module: it is available to `require` but is not auto-run. |
+| `@require` | Module to load before this script. Relative paths work. Repeatable. |
+
+The same `/* ==Grapple== ... ==/Grapple== */` header works in `.css` files; the
+URL headers apply to the stylesheet.
+
+Settings also include a **Group** label for filtering the app list. Use the app
+card menu's **Scripts & pages** entry to enable or disable scripts without editing
+files.
 
 ---
 
 ## Writing scripts
 
 Each injected page gets a global helper called **`grapple`**.
+
+Scripts are normal page scripts and can use `require` (or `grapple.require`) for
+small CommonJS-style modules. Put shared code in a subfolder and mark it
+`@module true`, or simply require it; the export is cached per page.
+
+```js
+// lib/format.js
+module.exports = {
+  title(value) {
+    return String(value).trim().toUpperCase();
+  },
+};
+
+// main.js
+const format = require("./lib/format.js");
+console.log(format.title("hello"));
+```
+
+`@require ./lib/format.js` in the header loads a dependency before the script
+starts. Native ES module `import` syntax is not used inside injected scripts; use
+`require` or a small wrapper so relative paths keep working in the page.
 
 ### Lifecycle
 
@@ -208,23 +269,65 @@ Supported options:
 | `timeout` | Milliseconds before giving up. `0` means wait indefinitely. |
 | `onTimeout` | Function called when `timeout` expires without a match. |
 
+### Shared storage and cross-page events
+
+`grapple.storage` is a per-app key/value store. It is available in every page,
+survives reloads and app restarts, and is not tied to a page origin. Values are
+JSON-serializable.
+
+```js
+await grapple.storage.set("compact-sidebar", true);
+const compact = await grapple.storage.get("compact-sidebar");
+await grapple.storage.remove("compact-sidebar");
+
+const keys = await grapple.storage.keys();
+await grapple.storage.clear();
+```
+
+`grapple.bus` sends a named event to every page of the same app. This is useful
+when a settings window should update the main window.
+
+```js
+const off = grapple.bus.on("refresh", (value) => {
+  console.log("another page asked for a refresh", value);
+});
+
+grapple.bus.emit("refresh", { reason: "settings" });
+off(); // unsubscribe
+```
+
+Both APIs fall back to `localStorage` when the host bridge is unavailable (for
+example in tests). In a real app the host-backed store is used.
+
 ### React
 
 ```js
-grapple.react.onCommit((root) => {
-  // after every React render commit
+const stop = grapple.react.onCommit((root) => {
+  // after every React render commit; returns an unsubscribe function
 });
 
-const roots = grapple.react.roots();              // all React roots
-const [sidebar] = grapple.react.find("Sidebar");  // find by component name
+const roots = grapple.react.roots();                    // all live roots
+const [sidebar] = grapple.react.find("Sidebar");        // substring match
+const first = grapple.react.findOne("Sidebar");         // first or null
+const same = grapple.react.find((fiber) => fiber.key === "sidebar");
 
 console.log(grapple.react.propsOf(sidebar));
-console.log(grapple.react.stateOf(sidebar));
+console.log(grapple.react.stateOf(sidebar));            // readable hook values
+console.log(grapple.react.hooks(sidebar));              // index, type, value, dispatch
+console.log(grapple.react.children(sidebar));           // direct child fibers
+console.log(grapple.react.path(sidebar));               // "App > Layout > Sidebar"
+console.log(grapple.react.describe(sidebar));
 
-// the component behind a DOM node
+// The component behind a DOM node, including a child element inside it.
 const fiber = grapple.react.fiberOf(document.querySelector("button"));
 console.log(grapple.react.componentName(fiber));
 ```
+
+`fiberOf` walks up the DOM until it finds a React fiber, so passing an inner
+element works. `find` matches a case-insensitive substring of the component name;
+use a function for exact or production-safe predicates. `stateOf` returns the
+hooks as readable `{ index, type, value }` records instead of React's internal
+linked list; `hooks` also exposes a `dispatch` function for state hooks.
 
 ### Vue 3
 
@@ -549,13 +652,16 @@ const theme = grapple.vue.inject(vm, "theme");
 ```js
 grapple.devtools();   // opens DevTools for the current page
 grapple.log("hello"); // writes to the page console
+const errors = grapple.errors(); // errors captured in this page
 ```
 
 `grapple.log` calls `console.log`. It appears in the Grapple per-app log only
 when **Log page console messages** is enabled in App settings.
 
-Scripts are plain page scripts — no `import`/`require`. They run in the page's own
-JavaScript world, so the app's globals, React fibers, and Vue instances are reachable.
+Scripts are plain page scripts - use `require`/`grapple.require` for modules. They
+run in the page's own JavaScript world, so the app's globals, React fibers, and Vue
+instances are reachable. Errors thrown by scripts are collected per page, written to
+the app log, and shown in **Scripts & pages** next to the file.
 
 ### Hot reload
 
@@ -579,7 +685,8 @@ Open the menu on an app card and choose **App settings**.
 
 | Setting | Meaning |
 | --- | --- |
-| Scripts folder | Where this app's `.js` files live. Defaults to LocalAppData. |
+| Scripts folder | Where this app's scripts and styles live. Defaults to LocalAppData. |
+| Group | Optional label for filtering and grouping the app list. |
 | Run on these pages | URL patterns (one per line, `*` matches anything) |
 | Skip these pages | URL patterns to ignore (ads, updater windows, …) |
 | F12 opens DevTools | Bind F12 inside the page |
@@ -587,14 +694,24 @@ Open the menu on an app card and choose **App settings**.
 | Reload the page when a script file changes | Hot reload by reloading when needed |
 | Reload the page once after attaching | Guarantees document-start at the cost of one reload |
 
-Changes apply the next time the app starts. **Open config file** shows the raw JSON.
+Script toggles and safe mode apply to an already running app. URL filters are read
+by the page bootstrap, so they apply on the next reload or app launch. **Open config
+file** shows the raw JSON.
 
 The app card menu also has:
 
-- **Pause injection** — keep the method installed, but launch the app untouched next time.
-- **Uninstall injection** — remove the shim or launch hook; scripts stay.
-- **Remove app** — remove the app from Grapple, optionally deleting its scripts.
-- **Change attachment method** — switch between DLL shim and launch hook.
+- **Scripts & pages** - script checkboxes, metadata, last errors, live pages, DevTools target selection, per-page reload, and the log viewer.
+- **Safe mode** - run the runtime but skip every user script.
+- **View log in Grapple** - open the per-app log viewer; **Open log file** opens it in the default editor.
+- **Pause injection** - keep the method installed, but launch the app untouched next time.
+- **Uninstall injection** - remove the shim or launch hook; scripts stay.
+- **Remove app** - remove the app from Grapple, optionally deleting its scripts. A timestamped backup is written first.
+- **Change attachment method** - switch between DLL shim and launch hook.
+- **Locate app executable** - appears when the configured `.exe` no longer exists.
+
+The main window also has a search box, a group filter, **Import**, and **Export**.
+Export writes one `.grapple.zip` with profiles, scripts, and shared storage. Import
+merges it back and keeps existing profiles when names or paths already exist.
 
 ---
 
@@ -662,12 +779,22 @@ Grapple stores its data here:
   apps\
     discord\
       config.json                detection result, method, filters, options
-      state.json                 current port, pages, injection state
+      state.json                 current port, pages, injection state, script errors
       grapple.log                per-app log
+      storage.json               shared grapple.storage values
+      command.json               temporary UI -> host commands
       hook.ini                   launch-hook settings
   scripts\
     discord\                   this app's scripts (default)
+  templates\                   optional defaults for new scripts/README
+  backups\                     timestamped backups made before removal
 ```
+
+The whole tree can be moved with `--data-dir <folder>` or kept next to the exe with
+`--portable`. Portable mode writes to `GrappleData\` beside `Grapple.exe`; it is
+useful on a USB drive or a machine where LocalAppData is managed. A tiny
+`Grapple.data` marker beside the exe remembers the folder so the hidden host uses
+the same data; delete the marker to return to the default folder.
 
 The exe can also be used from scripts:
 
@@ -676,11 +803,15 @@ The exe can also be used from scripts:
 | `Grapple.exe` | Open the main window |
 | `Grapple.exe --devtools <app>` | Open DevTools for a running app |
 | `Grapple.exe --add <path-to-exe>` | Register an app |
-| `Grapple.exe --remove <app>` | Uninstall injection and remove the app |
+| `Grapple.exe --remove <app>` | Uninstall injection, back up, and remove the app (scripts stay) |
 | `Grapple.exe --install-shim <app>` | Install/repair the DLL shim |
 | `Grapple.exe --uninstall-shim <app>` | Remove the DLL shim |
 | `Grapple.exe --install-hook <app>` | Install the launch hook (UAC) |
 | `Grapple.exe --uninstall-hook <app>` | Remove the launch hook (UAC) |
+| `Grapple.exe --version` | Show the Grapple version |
+| `Grapple.exe --diagnose` | Write a diagnostics report and select it in Explorer |
+| `Grapple.exe --portable` | Store data in `GrappleData\` next to the exe |
+| `Grapple.exe --data-dir <folder>` | Use a custom data folder |
 | `Grapple.exe --help` | Show this list |
 
 `<app>` is the short name shown in the data folder, for example `discord` or
@@ -702,6 +833,13 @@ on the app card (or close and reopen it). Check the app card status and the per-
 
 Open `Grapple.exe` once. It detects the new app version folder and repairs the shim.
 You can also use **Repair injection** if it is shown.
+
+**A bad script broke the app UI.**
+
+Open the app card menu and enable **Safe mode**, or choose **Scripts & pages** and
+disable the script. Safe mode reloads the runtime without running any user script;
+you can then fix the file and turn safe mode off. The manager shows the last error
+for each script and the app log records it.
 
 **The first page misses `grapple.early`.**
 
@@ -932,7 +1070,8 @@ the browser environment.
   a separate profile or allow a second instance. Use the DLL shim when that matters.
 - Qt WebEngine support is experimental.
 - Sciter, Flutter, Unity/Unreal, and other non-Chromium UI engines are not supported.
-- Scripts are plain page scripts; there is no `import`/`require` resolution.
+- Scripts use CommonJS-style `require`; native ES module `import` statements are not
+  supported inside the injected script itself.
 - The DLL shim is x64-only. On 32-bit apps, use the launch hook.
 - Windows 10/11, x64.
 - IFEO is machine-wide per executable name. Two apps with the same exe file name

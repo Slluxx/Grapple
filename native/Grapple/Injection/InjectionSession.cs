@@ -26,6 +26,7 @@ public sealed class InjectionSession : IDisposable
         public string SessionId { get; init; } = "";
         public string TargetId { get; init; } = "";
         public string Url { get; set; } = "";
+        public string Title { get; set; } = "";
         public bool DocumentStart { get; set; }
         public int InjectCount { get; set; }
         public string? MainFrameId { get; set; }
@@ -81,8 +82,10 @@ public sealed class InjectionSession : IDisposable
         _state.Port = _port;
         _state.StartedAt = DateTime.UtcNow.ToString("o");
         _state.Scripts = scriptNames;
+        _state.SafeMode = _profile.SafeMode;
         _state.Injecting = true;
         if (_profile.Console) _log.Info("console logging is on");
+        if (_profile.SafeMode) _log.Warn("safe mode: user scripts are disabled");
         WriteState(force: true);
 
         try
@@ -274,6 +277,7 @@ public sealed class InjectionSession : IDisposable
             }
 
             await ReconcilePagesAsync().ConfigureAwait(false);
+            await ProcessControlAsync().ConfigureAwait(false);
         }
     }
 
@@ -303,6 +307,8 @@ public sealed class InjectionSession : IDisposable
                 await ReconcilePagesAsync().ConfigureAwait(false);
                 nextReconcile = DateTime.UtcNow.AddSeconds(1);
             }
+
+            await ProcessControlAsync().ConfigureAwait(false);
 
             try
             {
@@ -372,19 +378,21 @@ public sealed class InjectionSession : IDisposable
         {
             if (_sessions.TryGetValue(target.Id, out var existing))
             {
-                if (!string.IsNullOrEmpty(target.Url) && !string.Equals(existing.Url, target.Url, StringComparison.Ordinal))
+                if ((!string.IsNullOrEmpty(target.Url) && !string.Equals(existing.Url, target.Url, StringComparison.Ordinal)) ||
+                    (!string.IsNullOrEmpty(target.Title) && !string.Equals(existing.Title, target.Title, StringComparison.Ordinal)))
                 {
                     existing.Url = target.Url;
+                    existing.Title = target.Title;
                     WriteState();
                 }
                 continue;
             }
 
-            await AttachCefPageAsync(target.Id, target.Url, target.WebSocketUrl).ConfigureAwait(false);
+            await AttachCefPageAsync(target.Id, target.Url, target.Title, target.WebSocketUrl).ConfigureAwait(false);
         }
     }
 
-    private async Task AttachCefPageAsync(string targetId, string url, string webSocketUrl)
+    private async Task AttachCefPageAsync(string targetId, string url, string title, string webSocketUrl)
     {
         CdpClient? client = null;
         try
@@ -395,6 +403,7 @@ public sealed class InjectionSession : IDisposable
                 SessionId = targetId,
                 TargetId = targetId,
                 Url = url,
+                Title = title,
                 Client = client,
             };
 
@@ -414,6 +423,9 @@ public sealed class InjectionSession : IDisposable
                 session.ScriptId = identifier.GetString();
             await client.SendAsync("Runtime.addBinding",
                     new { name = "__grappleDevTools" }, null, _cts.Token)
+                .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            await client.SendAsync("Runtime.addBinding",
+                    new { name = "__grappleHost" }, null, _cts.Token)
                 .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
             await client.SendAsync("Runtime.enable", null, null, _cts.Token)
                 .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
@@ -539,10 +551,10 @@ public sealed class InjectionSession : IDisposable
                     if (_profile.Console) HandleConsole(parameters);
                     break;
                 case "Runtime.exceptionThrown":
-                    if (_profile.Console) HandleException(parameters);
+                    HandleException(parameters);
                     break;
                 case "Runtime.bindingCalled":
-                    HandleBinding(parameters, sessionId);
+                    await HandleBindingAsync(parameters, sessionId).ConfigureAwait(false);
                     break;
             }
         }
@@ -610,6 +622,7 @@ public sealed class InjectionSession : IDisposable
             SessionId = sid,
             TargetId = targetId,
             Url = url,
+            Title = title,
             DocumentStart = waiting,
         };
         _sessions[sid] = session;
@@ -627,6 +640,8 @@ public sealed class InjectionSession : IDisposable
                 new { source = GuardedBundle }, sid).ConfigureAwait(false);
             var addBinding = await cdp.SendQueuedAsync("Runtime.addBinding",
                 new { name = "__grappleDevTools" }, sid).ConfigureAwait(false);
+            var addHostBinding = await cdp.SendQueuedAsync("Runtime.addBinding",
+                new { name = "__grappleHost" }, sid).ConfigureAwait(false);
             var runtimeEnable = await cdp.SendQueuedAsync("Runtime.enable", null, sid).ConfigureAwait(false);
 
             if (waiting)
@@ -651,7 +666,7 @@ public sealed class InjectionSession : IDisposable
 
             try
             {
-                await Task.WhenAll(pageEnable, runtimeEnable, addScript, addBinding)
+                await Task.WhenAll(pageEnable, runtimeEnable, addScript, addBinding, addHostBinding)
                     .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
             }
             catch
@@ -717,11 +732,13 @@ public sealed class InjectionSession : IDisposable
         if (!parameters.TryGetProperty("targetInfo", out var info)) return;
         var targetId = info.TryGetProperty("targetId", out var idElement) ? idElement.GetString() : null;
         var url = info.TryGetProperty("url", out var urlElement) ? urlElement.GetString() ?? "" : "";
+        var title = info.TryGetProperty("title", out var titleElement) ? titleElement.GetString() ?? "" : "";
         if (targetId is null) return;
 
         foreach (var session in _sessions.Values.Where(s => s.TargetId == targetId))
         {
             session.Url = url;
+            session.Title = title;
         }
         WriteState();
     }
@@ -780,6 +797,9 @@ public sealed class InjectionSession : IDisposable
             {
                 await SendPageAsync(session, "Runtime.addBinding",
                         new { name = "__grappleDevTools" })
+                    .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                await SendPageAsync(session, "Runtime.addBinding",
+                        new { name = "__grappleHost" })
                     .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
             }
             catch
@@ -898,15 +918,186 @@ public sealed class InjectionSession : IDisposable
                           ex.TryGetProperty("description", out var d)
             ? d.GetString()
             : null;
-        _log.Warn("page error: " + (text ?? description ?? "unknown"));
+        var url = details.TryGetProperty("url", out var u) ? u.GetString() : null;
+        var stack = description ?? "";
+        var isGrapple = (url?.Contains("grapple://", StringComparison.OrdinalIgnoreCase) ?? false) ||
+                        stack.Contains("grapple://", StringComparison.OrdinalIgnoreCase) ||
+                        (text?.Contains("grapple://", StringComparison.OrdinalIgnoreCase) ?? false);
+        if (!isGrapple && !_profile.Console) return;
+
+        var message = text ?? description ?? "unknown";
+        var script = ExtractScriptName(url, stack, text) ?? "page";
+        _log.Warn(isGrapple ? $"script error [{script}]: {message}" : "page error: " + message);
+        if (isGrapple) AddScriptError(script, message, stack);
     }
 
-    private void HandleBinding(JsonElement parameters, string? sessionId)
+    private static string? ExtractScriptName(string? url, string? description, string? text)
+    {
+        foreach (var candidate in new[] { url, description, text })
+        {
+            if (string.IsNullOrEmpty(candidate)) continue;
+            var index = candidate.IndexOf("grapple://", StringComparison.OrdinalIgnoreCase);
+            if (index < 0) continue;
+            var rest = candidate[(index + "grapple://".Length)..];
+            var end = rest.IndexOfAny(new[] { ' ', '\n', '\r', '\t', ')' });
+            if (end >= 0) rest = rest[..end];
+            if (rest.Length > 0) return rest;
+        }
+        return null;
+    }
+
+    private void AddScriptError(string script, string message, string? stack)
+    {
+        lock (_gate)
+        {
+            _state.ScriptErrors.RemoveAll(error => error.Script == script && error.Message == message);
+            _state.ScriptErrors.Add(new ScriptErrorState
+            {
+                Script = script,
+                Message = message,
+                Stack = stack,
+                Time = DateTime.UtcNow.ToString("o"),
+            });
+            if (_state.ScriptErrors.Count > 50) _state.ScriptErrors.RemoveAt(0);
+        }
+        WriteState(force: true);
+    }
+
+    private async Task HandleBindingAsync(JsonElement parameters, string? sessionId)
     {
         var name = parameters.TryGetProperty("name", out var n) ? n.GetString() : null;
-        if (!string.Equals(name, "__grappleDevTools", StringComparison.Ordinal)) return;
         if (sessionId is null || !_sessions.TryGetValue(sessionId, out var session)) return;
-        DevTools.Open(_profile, _port, session.TargetId);
+
+        if (string.Equals(name, "__grappleDevTools", StringComparison.Ordinal))
+        {
+            DevTools.Open(_profile, _port, session.TargetId);
+            return;
+        }
+        if (!string.Equals(name, "__grappleHost", StringComparison.Ordinal)) return;
+
+        var payload = parameters.TryGetProperty("payload", out var p) ? p.GetString() : null;
+        if (string.IsNullOrWhiteSpace(payload)) return;
+
+        try
+        {
+            using var document = JsonDocument.Parse(payload);
+            var root = document.RootElement;
+            var kind = root.TryGetProperty("kind", out var k) ? k.GetString() : null;
+            var id = root.TryGetProperty("id", out var i) ? i.GetString() : null;
+            var data = root.TryGetProperty("data", out var d) ? d : default;
+            if (string.IsNullOrEmpty(kind)) return;
+
+            switch (kind)
+            {
+                case "error":
+                {
+                    var script = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("script", out var s)
+                        ? s.GetString() ?? "script"
+                        : "script";
+                    var message = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("message", out var m)
+                        ? m.GetString() ?? "unknown error"
+                        : "unknown error";
+                    var stack = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("stack", out var st)
+                        ? st.GetString()
+                        : null;
+                    AddScriptError(script, message, stack);
+                    _log.Warn($"script error [{script}]: {message}");
+                    break;
+                }
+                case "storage:get":
+                {
+                    var key = GetString(data, "key");
+                    var value = StorageStore.Get(_profile, key);
+                    await ReplyAsync(session, id, new { ok = true, value }).ConfigureAwait(false);
+                    break;
+                }
+                case "storage:set":
+                {
+                    var key = GetString(data, "key");
+                    if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("value", out var value))
+                        StorageStore.Set(_profile, key, value);
+                    await ReplyAsync(session, id, new { ok = true }).ConfigureAwait(false);
+                    break;
+                }
+                case "storage:remove":
+                {
+                    StorageStore.Remove(_profile, GetString(data, "key"));
+                    await ReplyAsync(session, id, new { ok = true }).ConfigureAwait(false);
+                    break;
+                }
+                case "storage:clear":
+                {
+                    StorageStore.Clear(_profile);
+                    await ReplyAsync(session, id, new { ok = true }).ConfigureAwait(false);
+                    break;
+                }
+                case "storage:keys":
+                {
+                    await ReplyAsync(session, id, new { ok = true, value = StorageStore.Keys(_profile) }).ConfigureAwait(false);
+                    break;
+                }
+                case "bus:emit":
+                {
+                    var eventName = GetString(data, "event");
+                    var value = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("value", out var busValue)
+                        ? busValue.GetRawText()
+                        : "null";
+                    await BroadcastBusAsync(eventName, value).ConfigureAwait(false);
+                    break;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("host binding failed: " + ex.Message);
+        }
+    }
+
+    private static string GetString(JsonElement element, string property) =>
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(property, out var value)
+            ? value.GetString() ?? ""
+            : "";
+
+    private async Task ReplyAsync(PageSession session, string? id, object value)
+    {
+        if (string.IsNullOrEmpty(id)) return;
+        var json = JsonSerializer.Serialize(value, Json.Options);
+        var expression = "window.__grappleHostReply(" +
+                         JsonSerializer.Serialize(id) + "," +
+                         JsonSerializer.Serialize(json) + ")";
+        try
+        {
+            await SendPageAsync(session, "Runtime.evaluate",
+                    new { expression, returnByValue = true })
+                .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+        }
+        catch
+        {
+            // The page may have navigated while the request was in flight.
+        }
+    }
+
+    private async Task BroadcastBusAsync(string eventName, string json)
+    {
+        PageSession[] sessions;
+        lock (_gate) sessions = _sessions.Values.ToArray();
+        var expression = "window.__grappleBusMessage(" +
+                         JsonSerializer.Serialize(eventName) + "," +
+                         JsonSerializer.Serialize(json) + ")";
+        foreach (var session in sessions)
+        {
+            if (SessionClient(session) is null) continue;
+            try
+            {
+                await SendPageAsync(session, "Runtime.evaluate",
+                        new { expression, returnByValue = true })
+                    .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // best effort broadcast
+            }
+        }
     }
 
     private async Task ResumeAsync(string sessionId)
@@ -932,7 +1123,7 @@ public sealed class InjectionSession : IDisposable
             _watcher = new FileSystemWatcher(dir)
             {
                 Filter = "*.*",
-                IncludeSubdirectories = false,
+                IncludeSubdirectories = true,
                 NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
             };
             _watcher.Changed += OnScriptFileChanged;
@@ -953,7 +1144,8 @@ public sealed class InjectionSession : IDisposable
         if (e.Name is not null &&
             !(e.Name.EndsWith(".js", StringComparison.OrdinalIgnoreCase) ||
               e.Name.EndsWith(".cjs", StringComparison.OrdinalIgnoreCase) ||
-              e.Name.EndsWith(".mjs", StringComparison.OrdinalIgnoreCase)))
+              e.Name.EndsWith(".mjs", StringComparison.OrdinalIgnoreCase) ||
+              e.Name.EndsWith(".css", StringComparison.OrdinalIgnoreCase)))
         {
             return;
         }
@@ -967,8 +1159,14 @@ public sealed class InjectionSession : IDisposable
     {
         try
         {
+            RefreshProfileFromDisk();
             _bundle = Bundle.Build(_profile, out var names);
-            _state.Scripts = names;
+            lock (_gate)
+            {
+                _state.Scripts = names;
+                _state.SafeMode = _profile.SafeMode;
+                _state.ScriptErrors.Clear();
+            }
             _log.Info($"hot reload: {names.Count} script(s)");
 
             PageSession[] sessions;
@@ -993,11 +1191,106 @@ public sealed class InjectionSession : IDisposable
                 }
             }
 
-            WriteState();
+            WriteState(force: true);
         }
         catch (Exception ex)
         {
             _log.Warn("hot reload failed: " + ex.Message);
+        }
+    }
+
+    private void RefreshProfileFromDisk()
+    {
+        var updated = ProfileStore.Find(_profile.Name);
+        if (updated is null) return;
+        var scriptsChanged = !string.Equals(_profile.ResolvedScriptsDir, updated.ResolvedScriptsDir,
+            StringComparison.OrdinalIgnoreCase);
+        _profile.ScriptsDir = updated.ScriptsDir;
+        _profile.SafeMode = updated.SafeMode;
+        _profile.ScriptOverrides = updated.ScriptOverrides;
+        _profile.Group = updated.Group;
+        _profile.Console = updated.Console;
+        _profile.AutoReload = updated.AutoReload;
+        _profile.ReloadOnAttach = updated.ReloadOnAttach;
+        _profile.F12 = updated.F12;
+        _profile.Match = updated.Match;
+        _profile.Exclude = updated.Exclude;
+        if (!scriptsChanged) return;
+        try
+        {
+            _watcher?.Dispose();
+            _watcher = null;
+            StartWatching();
+        }
+        catch
+        {
+            // the next app launch will pick up the new folder
+        }
+    }
+
+    private async Task ProcessControlAsync()
+    {
+        var command = ControlStore.Take(_profile);
+        if (command is null) return;
+        try
+        {
+            switch (command.Type)
+            {
+                case "reload-scripts":
+                    await ReloadAsync().ConfigureAwait(false);
+                    break;
+                case "reload-page":
+                    await ReloadPageAsync(command.TargetId).ConfigureAwait(false);
+                    break;
+                case "reload-all":
+                    await ReloadAllPagesAsync().ConfigureAwait(false);
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"control command {command.Type} failed: {ex.Message}");
+        }
+    }
+
+    private async Task ReloadPageAsync(string? targetId)
+    {
+        PageSession[] sessions;
+        lock (_gate) sessions = _sessions.Values.ToArray();
+        foreach (var session in sessions)
+        {
+            if (!string.IsNullOrEmpty(targetId) &&
+                !string.Equals(session.TargetId, targetId, StringComparison.Ordinal) &&
+                !string.Equals(session.SessionId, targetId, StringComparison.Ordinal))
+                continue;
+            if (SessionClient(session) is null) continue;
+            try
+            {
+                await SendPageAsync(session, "Page.reload", new { ignoreCache = false }).ConfigureAwait(false);
+                if (string.IsNullOrEmpty(targetId)) break;
+            }
+            catch
+            {
+                // page may be closing
+            }
+        }
+    }
+
+    private async Task ReloadAllPagesAsync()
+    {
+        PageSession[] sessions;
+        lock (_gate) sessions = _sessions.Values.ToArray();
+        foreach (var session in sessions)
+        {
+            if (SessionClient(session) is null) continue;
+            try
+            {
+                await SendPageAsync(session, "Page.reload", new { ignoreCache = false }).ConfigureAwait(false);
+            }
+            catch
+            {
+                // page may be closing
+            }
         }
     }
 
@@ -1065,8 +1358,16 @@ public sealed class InjectionSession : IDisposable
         lock (_gate)
         {
             _state.Pages = _sessions.Values
-                .Select(s => new PageState { Url = s.Url, Injected = s.InjectCount > 0, DocumentStart = s.DocumentStart })
+                .Select(s => new PageState
+                {
+                    Id = s.TargetId,
+                    Title = s.Title,
+                    Url = s.Url,
+                    Injected = s.InjectCount > 0,
+                    DocumentStart = s.DocumentStart,
+                })
                 .ToList();
+            _state.SafeMode = _profile.SafeMode;
             try
             {
                 StateStore.Write(_profile, _state);

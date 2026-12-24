@@ -8,6 +8,7 @@ public sealed class SettingsForm : Form
 {
     private readonly Profile _profile;
     private readonly TextBox _scripts;
+    private readonly TextBox _group;
     private readonly TextBox _match;
     private readonly TextBox _skip;
     private readonly CheckBox _f12;
@@ -26,7 +27,7 @@ public sealed class SettingsForm : Form
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
-        ClientSize = new Size(612, 546);
+        ClientSize = new Size(612, 584);
 
         var title = Theme.Label(profile.DisplayName, 14f, Theme.Text, FontStyle.Bold);
         title.Location = new Point(22, 16);
@@ -65,56 +66,66 @@ public sealed class SettingsForm : Form
         Controls.Add(useDefault);
 
         var matchLabel = Theme.Label("Run on these pages", 9f, Theme.Muted);
-        matchLabel.Location = new Point(22, 138);
+        matchLabel.Location = new Point(22, 176);
         Controls.Add(matchLabel);
 
+        var groupLabel = Theme.Label("Group", 9f, Theme.Muted);
+        groupLabel.Location = new Point(22, 138);
+        Controls.Add(groupLabel);
+
+        _group = Input();
+        _group.Location = new Point(74, 134);
+        _group.Width = 248;
+        _group.Text = profile.Group ?? "";
+        Controls.Add(_group);
+
         var matchHint = Theme.Label("One pattern per line.  * matches anything.", 8f, Theme.Muted);
-        matchHint.Location = new Point(154, 140);
+        matchHint.Location = new Point(154, 178);
         Controls.Add(matchHint);
 
         _match = Input(multiline: true);
-        _match.Location = new Point(22, 160);
+        _match.Location = new Point(22, 198);
         _match.Size = new Size(548, 58);
         _match.Text = string.Join(Environment.NewLine, profile.Match);
         Controls.Add(_match);
 
         var skipLabel = Theme.Label("Skip these pages", 9f, Theme.Muted);
-        skipLabel.Location = new Point(22, 228);
+        skipLabel.Location = new Point(22, 266);
         Controls.Add(skipLabel);
 
         _skip = Input(multiline: true);
-        _skip.Location = new Point(22, 248);
+        _skip.Location = new Point(22, 286);
         _skip.Size = new Size(548, 44);
         _skip.Text = string.Join(Environment.NewLine, profile.Exclude);
         Controls.Add(_skip);
 
-        _f12 = Check("F12 opens DevTools", profile.F12, 22, 310);
-        _console = Check("Log page console messages to the log file", profile.Console, 22, 338);
-        _autoReload = Check("Reload the page when a script file changes", profile.AutoReload, 22, 366);
-        _reloadOnAttach = Check("Reload the page once after attaching (guarantees document-start)", profile.ReloadOnAttach, 22, 394);
+        _f12 = Check("F12 opens DevTools", profile.F12, 22, 348);
+        _console = Check("Log page console messages to the log file", profile.Console, 22, 376);
+        _autoReload = Check("Reload the page when a script file changes", profile.AutoReload, 22, 404);
+        _reloadOnAttach = Check("Reload the page once after attaching (guarantees document-start)", profile.ReloadOnAttach, 22, 432);
 
         var method = Theme.Label(
             "Attachment:  " + Injector.MethodLabel(profile) + (profile.Disabled ? "  ·  paused" : ""),
             9f, profile.Disabled ? Theme.Muted : Injector.IsInstalled(profile) ? Theme.Success : Theme.Warning);
-        method.Location = new Point(22, 428);
+        method.Location = new Point(22, 466);
         Controls.Add(method);
 
         var note = Theme.Label("Filters apply the next time you launch the app.", 8f, Theme.Muted);
-        note.Location = new Point(22, 462);
+        note.Location = new Point(22, 500);
         Controls.Add(note);
 
         var save = Theme.Button("Save", Color.White, Theme.Accent, 92, 32, bold: true);
-        save.Location = new Point(392, 490);
+        save.Location = new Point(392, 528);
         save.Click += (_, _) => SaveSettings();
         Controls.Add(save);
 
         var cancel = Theme.Button("Cancel", Theme.Text, Theme.SurfaceRaised, 92, 32);
-        cancel.Location = new Point(492, 490);
+        cancel.Location = new Point(492, 528);
         cancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         Controls.Add(cancel);
 
         var config = Theme.Button("Open config file", Theme.Muted, Theme.Background, 130, 24);
-        config.Location = new Point(18, 494);
+        config.Location = new Point(18, 532);
         config.Font = Theme.Ui(8.5f);
         config.Click += (_, _) => OpenFile(Paths.ConfigPath(profile.Name));
         Controls.Add(config);
@@ -189,6 +200,7 @@ public sealed class SettingsForm : Form
         }
 
         _profile.ScriptsDir = scripts;
+        _profile.Group = _group.Text.Trim();
         _profile.Match = Split(_match.Text);
         _profile.Exclude = Split(_skip.Text);
         _profile.F12 = _f12.Checked;

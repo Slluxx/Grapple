@@ -5,18 +5,100 @@ namespace Grapple.Core;
 /// <summary>Every path Grapple uses. Profiles, logs, and scripts stay in LocalAppData; the hook lives in ProgramData.</summary>
 public static class Paths
 {
-    public static string DataDir => Ensure(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Grapple"));
+    private static string? _dataDir;
+    private const string MarkerName = "Grapple.data";
+
+    /// <summary>
+    /// Redirect all per-user data. Used by --data-dir and --portable. Call
+    /// before touching any path property. When <paramref name="persist"/> is
+    /// true, a tiny marker is written next to Grapple.exe so the hidden host
+    /// (started by the launch hook or shim) finds the same folder.
+    /// </summary>
+    public static void UseDataDir(string dir, bool persist = false)
+    {
+        _dataDir = Path.GetFullPath(dir);
+        Directory.CreateDirectory(_dataDir);
+        if (!persist) return;
+        try
+        {
+            File.WriteAllText(MarkerPath, _dataDir);
+        }
+        catch
+        {
+            // A read-only install can still use an explicit --data-dir.
+        }
+    }
+
+    private static string? ExecutableDir
+    {
+        get
+        {
+            try
+            {
+                return Path.GetDirectoryName(Executable);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    private static string MarkerPath =>
+        Path.Combine(ExecutableDir ?? Environment.CurrentDirectory, MarkerName);
+
+    private static string ResolveDataDir()
+    {
+        if (!string.IsNullOrWhiteSpace(_dataDir)) return _dataDir!;
+
+        var environment = Environment.GetEnvironmentVariable("GRAPPLE_DATA_DIR");
+        if (!string.IsNullOrWhiteSpace(environment))
+        {
+            try { return Path.GetFullPath(environment); }
+            catch { /* fall through */ }
+        }
+
+        try
+        {
+            if (File.Exists(MarkerPath))
+            {
+                var marker = File.ReadAllText(MarkerPath).Trim();
+                if (marker.Length > 0)
+                {
+                    var baseDir = ExecutableDir ?? Environment.CurrentDirectory;
+                    return Path.GetFullPath(Path.IsPathRooted(marker) ? marker : Path.Combine(baseDir, marker));
+                }
+            }
+        }
+        catch
+        {
+            // fall through to the default
+        }
+
+        var portable = Path.Combine(ExecutableDir ?? Environment.CurrentDirectory, "GrappleData");
+        if (Directory.Exists(portable)) return portable;
+
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Grapple");
+    }
+
+    public static string DataDir => Ensure(ResolveDataDir());
 
     public static string AppsDir => Ensure(Path.Combine(DataDir, "apps"));
 
     public static string GlobalLog => Path.Combine(DataDir, "grapple.log");
+
+    public static string TemplatesDir => Ensure(Path.Combine(DataDir, "templates"));
 
     public static string ProfileDir(string slug) => Path.Combine(AppsDir, slug);
 
     public static string ConfigPath(string slug) => Path.Combine(ProfileDir(slug), "config.json");
 
     public static string StatePath(string slug) => Path.Combine(ProfileDir(slug), "state.json");
+
+    public static string CommandPath(string slug) => Path.Combine(ProfileDir(slug), "command.json");
+
+    public static string StoragePath(string slug) => Path.Combine(ProfileDir(slug), "storage.json");
 
     public static string LogPath(string slug) => Path.Combine(ProfileDir(slug), "grapple.log");
 

@@ -82,6 +82,9 @@ public sealed class AppCard : Panel
     public event Action<AppCard>? ChangeMethodRequested;
     public event Action<AppCard>? OpenScriptsRequested;
     public event Action<AppCard>? OpenLogRequested;
+    public event Action<AppCard>? RuntimeRequested;
+    public event Action<AppCard>? SafeModeRequested;
+    public event Action<AppCard>? LocateRequested;
 
     public AppCard(Profile profile)
     {
@@ -242,9 +245,10 @@ public sealed class AppCard : Panel
         _path.Text = _profile.Exe;
         var method = Injector.MethodLabel(_profile);
         if (_profile.Disabled && Injector.HasMethod(_profile)) method += " · paused";
-        _meta.Text = $"{method}  ·  {ScriptCount(_profile)}  ·  open scripts";
+        if (_profile.SafeMode) method += " · safe mode";
+        var group = string.IsNullOrWhiteSpace(_profile.Group) ? "" : _profile.Group + "  ·  ";
+        _meta.Text = $"{group}{method}  ·  {ScriptCount(_profile)}  ·  open scripts";
     }
-
     public void SetStatus(string text, Color color)
     {
         if (IsDisposed) return;
@@ -288,8 +292,25 @@ public sealed class AppCard : Panel
         }
 
         menu.Items.Add(new ToolStripSeparator());
+        if (!File.Exists(_profile.Exe))
+            menu.Items.Add(DarkMenu.Item("Locate app executable…", () => LocateRequested?.Invoke(this)));
+        menu.Items.Add(DarkMenu.Item("Scripts & pages…", () => RuntimeRequested?.Invoke(this)));
         menu.Items.Add(DarkMenu.Item("Open scripts folder", () => OpenScriptsRequested?.Invoke(this)));
-        menu.Items.Add(DarkMenu.Item("Open log file", () => OpenLogRequested?.Invoke(this)));
+        menu.Items.Add(DarkMenu.Item(_profile.SafeMode ? "Disable safe mode" : "Safe mode (no scripts)",
+            () => SafeModeRequested?.Invoke(this)));
+        menu.Items.Add(DarkMenu.Item("View log in Grapple", () => OpenLogRequested?.Invoke(this)));
+        menu.Items.Add(DarkMenu.Item("Open log file", () =>
+        {
+            try
+            {
+                var path = Paths.LogPath(_profile.Name);
+                if (File.Exists(path)) System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
+            }
+            catch
+            {
+                // ignore
+            }
+        }));
         menu.Items.Add(DarkMenu.Item("Open app folder", () =>
         {
             try
@@ -319,18 +340,13 @@ public sealed class AppCard : Panel
     {
         try
         {
-            var dir = profile.ResolvedScriptsDir;
-            if (!Directory.Exists(dir)) return "no scripts";
-            var count = Directory.EnumerateFiles(dir)
-                .Count(f => f.EndsWith(".js", StringComparison.OrdinalIgnoreCase) ||
-                            f.EndsWith(".cjs", StringComparison.OrdinalIgnoreCase) ||
-                            f.EndsWith(".mjs", StringComparison.OrdinalIgnoreCase));
-            return count switch
-            {
-                0 => "no scripts",
-                1 => "1 script",
-                _ => $"{count} scripts",
-            };
+            var scripts = ScriptCatalog.Load(profile);
+            var count = scripts.Count(script => script.Enabled);
+            var errors = StateStore.Read(profile)?.ScriptErrors?.Count ?? 0;
+            if (count == 0) return profile.SafeMode ? "safe mode" : "no scripts";
+            var text = count == 1 ? "1 script" : $"{count} scripts";
+            if (errors > 0) text += $" · {errors} error{(errors == 1 ? "" : "s")}";
+            return text;
         }
         catch
         {

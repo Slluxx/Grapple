@@ -16,6 +16,18 @@ public sealed class Profile
     public bool ReloadOnAttach { get; set; }
     public bool F12 { get; set; } = true;
 
+    /// <summary>Run the runtime but skip every user script (a recovery mode).</summary>
+    public bool SafeMode { get; set; }
+
+    /// <summary>Optional label used by the app list filter.</summary>
+    public string? Group { get; set; }
+
+    /// <summary>
+    /// Per-file overrides for scripts that declare <c>@enabled</c>. Keys are
+    /// relative script paths using forward slashes.
+    /// </summary>
+    public Dictionary<string, bool> ScriptOverrides { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>"ifeo" (Windows launch hook) or "shim" (DLL next to the app).</summary>
     public string? Method { get; set; }
 

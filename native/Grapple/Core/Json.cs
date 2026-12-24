@@ -20,7 +20,11 @@ public static class Json
         try
         {
             if (!File.Exists(file)) return null;
-            var text = File.ReadAllText(file);
+            string text;
+            using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read,
+                       FileShare.ReadWrite | FileShare.Delete))
+            using (var reader = new StreamReader(stream))
+                text = reader.ReadToEnd();
             if (string.IsNullOrWhiteSpace(text)) return null;
             return JsonSerializer.Deserialize<T>(text, Options);
         }
@@ -36,7 +40,6 @@ public static class Json
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         var tmp = file + ".tmp";
         File.WriteAllText(tmp, JsonSerializer.Serialize(value, Options));
-        if (File.Exists(file)) File.Delete(file);
-        File.Move(tmp, file);
+        File.Move(tmp, file, overwrite: true);
     }
 }

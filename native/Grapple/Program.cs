@@ -11,6 +11,7 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        args = ConfigureData(args);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
@@ -45,6 +46,13 @@ internal static class Program
 
                 case "--uninstall-shim":
                     return ChangeShim(rest.FirstOrDefault(), install: false);
+
+                case "--version":
+                    MessageBox.Show($"Grapple {Bundle.Version}", "Grapple");
+                    return 0;
+
+                case "--diagnose":
+                    return WriteDiagnostics();
 
                 case "--help":
                 case "-h":
@@ -232,6 +240,7 @@ internal static class Program
         if (profile is null) return 2;
         try
         {
+            ProfileStore.Backup(profile);
             Injector.Uninstall(profile);
         }
         catch (Exception ex)
@@ -256,8 +265,80 @@ internal static class Program
             "  Grapple.exe --install-shim <app>   Use the DLL shim\n" +
             "  Grapple.exe --uninstall-shim <app> Remove the DLL shim\n" +
             "  Grapple.exe --install-hook <app>   Install the launch hook (UAC)\n" +
-            "  Grapple.exe --uninstall-hook <app> Remove the launch hook (UAC)\n",
+            "  Grapple.exe --uninstall-hook <app> Remove the launch hook (UAC)\n" +
+            "  Grapple.exe --version           Show the version\n" +
+            "  Grapple.exe --diagnose          Write a diagnostics report\n\n" +
+            "Portable data:\n" +
+            "  Grapple.exe --portable\n" +
+            "  Grapple.exe --data-dir <folder>\n",
             "Grapple");
+        return 0;
+    }
+
+    private static string[] ConfigureData(string[] args)
+    {
+        var rest = new List<string>();
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (arg.Equals("--portable", StringComparison.OrdinalIgnoreCase))
+            {
+                var baseDir = Path.GetDirectoryName(Paths.Executable) ?? Environment.CurrentDirectory;
+                Paths.UseDataDir(Path.Combine(baseDir, "GrappleData"), persist: true);
+                continue;
+            }
+            if (arg.Equals("--data-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                Paths.UseDataDir(args[++i], persist: true);
+                continue;
+            }
+            rest.Add(arg);
+        }
+        return rest.ToArray();
+    }
+
+    private static int WriteDiagnostics()
+    {
+        var file = Path.Combine(Paths.DataDir, $"diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.txt");
+        var text = new System.Text.StringBuilder();
+        text.AppendLine("Grapple diagnostics");
+        text.AppendLine("Version: " + Bundle.Version);
+        text.AppendLine("Time: " + DateTime.Now.ToString("o"));
+        text.AppendLine("OS: " + Environment.OSVersion);
+        text.AppendLine("64-bit process: " + Environment.Is64BitProcess);
+        text.AppendLine("Data: " + Paths.DataDir);
+        text.AppendLine();
+        foreach (var profile in ProfileStore.LoadAll())
+        {
+            text.AppendLine($"[{profile.Name}] {profile.DisplayName}");
+            text.AppendLine("  exe: " + profile.Exe);
+            text.AppendLine("  type: " + profile.Type);
+            text.AppendLine("  method: " + Injector.MethodLabel(profile));
+            text.AppendLine("  scripts: " + profile.ResolvedScriptsDir);
+            text.AppendLine("  safe mode: " + profile.SafeMode);
+            var state = StateStore.Read(profile);
+            if (state is not null)
+            {
+                var pages = state.Pages ?? new List<PageState>();
+                var errors = state.ScriptErrors ?? new List<ScriptErrorState>();
+                text.AppendLine($"  host: port {state.Port}, {pages.Count} page(s), {errors.Count} error(s)");
+                foreach (var page in pages)
+                    text.AppendLine($"    - {page.Title}: {page.Url} ({page.Injected})");
+                foreach (var error in errors.Take(10))
+                    text.AppendLine($"    ! {error.Script}: {error.Message}");
+            }
+            text.AppendLine();
+        }
+        try
+        {
+            File.WriteAllText(file, text.ToString());
+            System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{file}\"");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "Grapple diagnostics", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return 1;
+        }
         return 0;
     }
 }

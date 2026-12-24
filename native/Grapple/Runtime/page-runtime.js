@@ -26,7 +26,21 @@
       reactHookInstalled: false,
       historyPatched: false,
       hotkeyBound: false,
+      scriptErrors: [],
+      moduleCache: {},
+      fileMap: {},
+      hostWaiters: {},
+      hostSequence: 0,
+      busHandlers: {},
     });
+
+  // A runtime reload keeps the same state object but must reset generation
+  // specific values.
+  G.scriptErrors = [];
+  G.moduleCache = {};
+  G.fileMap = {};
+  G.hostWaiters = G.hostWaiters || {};
+  G.busHandlers = G.busHandlers || {};
 
   function now() {
     try {
@@ -40,8 +54,99 @@
     try {
       return fn();
     } catch (error) {
-      console.error("[grapple] error in " + (label || "script"), error);
+      reportError(label || "script", error);
     }
+  }
+
+  function reportError(script, error) {
+    var message = error && error.message ? String(error.message) : String(error);
+    var stack = error && error.stack ? String(error.stack) : "";
+    var entry = { script: String(script || "script"), message: message, stack: stack, time: Date.now() };
+    G.scriptErrors.push(entry);
+    if (G.scriptErrors.length > 100) G.scriptErrors.shift();
+    console.error("[grapple] error in " + entry.script, error);
+    hostNotify("error", entry);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Host bridge                                                         */
+  /* ------------------------------------------------------------------ */
+
+  function hostAvailable() {
+    return typeof window.__grappleHost === "function";
+  }
+
+  function hostNotify(kind, data) {
+    if (!hostAvailable()) return;
+    try {
+      window.__grappleHost(JSON.stringify({ kind: kind, data: data === undefined ? null : data }));
+    } catch (e) {
+      /* host is unavailable during startup/tests */
+    }
+  }
+
+  function hostRequest(kind, data) {
+    if (!hostAvailable()) return Promise.reject(new Error("Grapple host is unavailable"));
+    var id = String(++G.hostSequence);
+    return new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () {
+        delete G.hostWaiters[id];
+        reject(new Error("Grapple host request timed out: " + kind));
+      }, 5000);
+      G.hostWaiters[id] = {
+        resolve: function (value) {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: function (error) {
+          clearTimeout(timer);
+          reject(error);
+        },
+      };
+      try {
+        window.__grappleHost(JSON.stringify({ id: id, kind: kind, data: data === undefined ? null : data }));
+      } catch (error) {
+        clearTimeout(timer);
+        delete G.hostWaiters[id];
+        reject(error);
+      }
+    });
+  }
+
+  if (typeof window.__grappleHostReply !== "function") {
+    window.__grappleHostReply = function (id, text) {
+      var waiter = G.hostWaiters[id];
+      if (!waiter) return;
+      delete G.hostWaiters[id];
+      var message;
+      try {
+        message = JSON.parse(text);
+      } catch (error) {
+        waiter.reject(error);
+        return;
+      }
+      if (message && message.ok) waiter.resolve(message.value);
+      else waiter.reject(new Error((message && message.error) || "Grapple host request failed"));
+    };
+  }
+
+  if (typeof window.__grappleBusMessage !== "function") {
+    window.__grappleBusMessage = function (event, text) {
+      var value;
+      try {
+        value = JSON.parse(text);
+      } catch (error) {
+        value = text;
+      }
+      var handlers = G.busHandlers[event] || [];
+      for (var i = 0; i < handlers.length; i++) {
+        (function (handler) {
+          safe(function () {
+            handler(value);
+          }, "bus:" + event);
+        })(handlers[i]);
+      }
+    };
   }
 
   function log() {
@@ -72,9 +177,12 @@
 
   function onLoad(fn) {
     if (document.readyState === "complete") return safe(fn, "load");
-    window.addEventListener("load", fn, { once: true });
+    var handler = function () {
+      safe(fn, "load");
+    };
+    window.addEventListener("load", handler, { once: true });
     G.cleanups.push(function () {
-      window.removeEventListener("load", fn);
+      window.removeEventListener("load", handler);
     });
   }
 
@@ -260,6 +368,16 @@
     return null;
   }
 
+  function fiberOf(node) {
+    var current = node;
+    while (current) {
+      var fiber = fiberKey(current);
+      if (fiber) return fiber;
+      current = current.parentElement || (current.host && current.host.parentElement) || null;
+    }
+    return null;
+  }
+
   function componentName(fiber) {
     if (!fiber) return null;
     var type = fiber.type || fiber.elementType;
@@ -267,8 +385,15 @@
     if (typeof type === "function") return type.displayName || type.name || null;
     if (type && typeof type === "object") {
       var render = type.render;
-      return type.displayName || (render && (render.displayName || render.name)) || null;
+      return (
+        type.displayName ||
+        type.name ||
+        (render && (render.displayName || render.name)) ||
+        (type.type && (type.type.displayName || type.type.name)) ||
+        null
+      );
     }
+    if (fiber.tag === 3) return "Root";
     return null;
   }
 
@@ -284,25 +409,116 @@
     }
   }
 
+  function reactChildren(fiber) {
+    var out = [];
+    if (!fiber) return out;
+    var child = fiber.child;
+    while (child) {
+      out.push(child);
+      child = child.sibling;
+    }
+    return out;
+  }
+
+  function reactPath(fiber) {
+    var names = [];
+    for (var current = fiber; current; current = current.return) {
+      var name = componentName(current);
+      if (name) names.push(name);
+    }
+    return names.reverse().join(" > ");
+  }
+
+  function reactState(fiber) {
+    var out = [];
+    var hook = fiber && fiber.memoizedState;
+    var index = 0;
+    while (hook && index++ < 100) {
+      var value = hook.memoizedState;
+      if (value && typeof value === "object" && typeof value.create === "function") {
+        out.push({ index: index - 1, type: "effect", value: undefined });
+      } else if (value && typeof value === "object" && "current" in value) {
+        out.push({ index: index - 1, type: "ref", value: value.current });
+      } else {
+        out.push({ index: index - 1, type: "state", value: value });
+      }
+      hook = hook.next;
+    }
+    return out;
+  }
+
+  function reactHooks(fiber) {
+    var out = [];
+    var hook = fiber && fiber.memoizedState;
+    var index = 0;
+    while (hook && index++ < 100) {
+      var value = hook.memoizedState;
+      var type = "state";
+      if (value && typeof value === "object" && typeof value.create === "function") type = "effect";
+      else if (value && typeof value === "object" && "current" in value) type = "ref";
+      else if (hook.queue && typeof hook.queue.dispatch === "function") type = "state";
+      out.push({
+        index: index - 1,
+        type: type,
+        value: type === "ref" ? value.current : type === "effect" ? undefined : value,
+        dispatch: hook.queue && typeof hook.queue.dispatch === "function" ? hook.queue.dispatch : null,
+      });
+      hook = hook.next;
+    }
+    return out;
+  }
+
+  function reactDescribe(fiber) {
+    return {
+      name: componentName(fiber) || "Anonymous",
+      path: reactPath(fiber),
+      key: fiber && fiber.key,
+      props: Object.keys((fiber && fiber.memoizedProps) || {}),
+      hooks: reactState(fiber).length,
+      parent: fiber && fiber.return ? componentName(fiber.return) : null,
+    };
+  }
+
   var react = {
     install: installReactHook,
     roots: function () {
-      return Array.from(G.reactRoots);
+      var roots = Array.from(G.reactRoots);
+      for (var i = roots.length - 1; i >= 0; i--) {
+        if (!roots[i] || !roots[i].current) roots.splice(i, 1);
+      }
+      return roots;
     },
     onCommit: function (fn) {
       installReactHook();
       G.commitHandlers.push(fn);
+      return function () {
+        var index = G.commitHandlers.indexOf(fn);
+        if (index >= 0) G.commitHandlers.splice(index, 1);
+      };
     },
-    fiberOf: function (node) {
-      return node ? fiberKey(node) : null;
+    fiberOf: fiberOf,
+    componentOf: function (node) {
+      var fiber = fiberOf(node);
+      while (fiber && !componentName(fiber)) fiber = fiber.return;
+      return fiber;
     },
     componentName: componentName,
+    children: reactChildren,
+    path: reactPath,
+    name: componentName,
+    propsOf: function (fiber) {
+      return fiber && fiber.memoizedProps;
+    },
+    stateOf: reactState,
+    hooks: reactHooks,
+    describe: reactDescribe,
     find: function (predicate) {
       var found = [];
       var match =
         typeof predicate === "string"
           ? function (fiber) {
-              return componentName(fiber) === predicate;
+              var name = componentName(fiber);
+              return !!name && name.toLowerCase().indexOf(predicate.toLowerCase()) !== -1;
             }
           : predicate;
       react.roots().forEach(function (root) {
@@ -315,11 +531,19 @@
     findFirst: function (predicate) {
       return react.find(predicate)[0] || null;
     },
-    propsOf: function (fiber) {
-      return fiber && fiber.memoizedProps;
+    findOne: function (predicate) {
+      return react.find(predicate)[0] || null;
     },
-    stateOf: function (fiber) {
-      return fiber && fiber.memoizedState;
+    tree: function (fiber) {
+      var out = [];
+      var visit = function (node, depth) {
+        if (!node) return;
+        out.push({ depth: depth, name: componentName(node), fiber: node });
+        for (var child = node.child; child; child = child.sibling) visit(child, depth + 1);
+      };
+      if (fiber) visit(fiber, 0);
+      else react.roots().forEach(function (root) { visit(root.current, 0); });
+      return out;
     },
   };
 
@@ -1068,13 +1292,128 @@
 
   function matches(include, exclude) {
     var href = location.href;
-    var included = (include || []).some(function (pattern) {
+    var included = !include || include.length === 0 || include.some(function (pattern) {
       return globToRegExp(pattern).test(href);
     });
     var excluded = (exclude || []).some(function (pattern) {
       return globToRegExp(pattern).test(href);
     });
     return included && !excluded;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Modules                                                            */
+  /* ------------------------------------------------------------------ */
+
+  function normalizePath(path) {
+    var parts = String(path).replace(/\\/g, "/").split("/");
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var part = parts[i];
+      if (!part || part === ".") continue;
+      if (part === "..") out.pop();
+      else out.push(part);
+    }
+    return out.join("/");
+  }
+
+  function resolveFile(spec, from) {
+    var source = from ? String(from) : "";
+    var base = source.indexOf("/") >= 0 ? source.replace(/\/[^/]*$/, "") : "";
+    var target = String(spec || "").charAt(0) === "/"
+      ? normalizePath(String(spec).slice(1))
+      : normalizePath((base ? base + "/" : "") + spec);
+    var candidates = [
+      target,
+      target + ".js",
+      target + ".cjs",
+      target + ".mjs",
+      target + "/index.js",
+      target + "/index.cjs",
+      target + "/index.mjs",
+    ];
+    for (var i = 0; i < candidates.length; i++) {
+      if (G.fileMap[candidates[i]]) return candidates[i];
+    }
+    // Also allow requiring a bare file name regardless of its folder.
+    var keys = Object.keys(G.fileMap);
+    for (var j = 0; j < keys.length; j++) {
+      if (keys[j] === target || keys[j].slice(-(target.length + 1)) === "/" + target) return keys[j];
+    }
+    throw new Error("[grapple] module not found: " + spec);
+  }
+
+  function makeRequire(from) {
+    return function (spec) {
+      var path = resolveFile(spec, from);
+      return runFile(G.fileMap[path], path);
+    };
+  }
+
+  function runFile(file, path) {
+    if (!file) throw new Error("[grapple] module not found");
+    path = path || file.path;
+    var cached = G.moduleCache[path];
+    if (cached) return cached.exports;
+
+    var module = { id: path, exports: {} };
+    G.moduleCache[path] = module;
+    var require = makeRequire(path);
+    try {
+      // eslint-disable-next-line no-new-func
+      var fn = new Function(
+        "grapple",
+        "module",
+        "exports",
+        "require",
+        file.code + "\n//# sourceURL=grapple://" + path
+      );
+      for (var i = 0; i < (file.requires || []).length; i++) {
+        try {
+          require(file.requires[i]);
+        } catch (error) {
+          reportError(path + " (require " + file.requires[i] + ")", error);
+        }
+      }
+      var result = fn(grapple, module, module.exports, require);
+      if (result && typeof result.then === "function") {
+        result.catch(function (error) {
+          reportError(path, error);
+        });
+      }
+    } catch (error) {
+      reportError(path, error);
+    }
+    return module.exports;
+  }
+
+  function runAt(file) {
+    var invoke = function () {
+      runFile(file, file.path);
+    };
+    if (file.runAt === "dom") return domReady(invoke);
+    if (file.runAt === "load") return onLoad(invoke);
+    if (file.runAt === "idle") {
+      return onLoad(function () {
+        if (typeof requestIdleCallback === "function") requestIdleCallback(invoke);
+        else setTimeout(invoke, 0);
+      });
+    }
+    return invoke();
+  }
+
+  function applyStyles(styles) {
+    var old = document.querySelectorAll("style[data-grapple-file]");
+    for (var i = 0; i < old.length; i++) old[i].remove();
+    for (var j = 0; j < styles.length; j++) {
+      var style = styles[j];
+      if (!matches(style.match, style.exclude)) continue;
+      var element = document.createElement("style");
+      element.setAttribute("data-grapple-file", style.path);
+      element.setAttribute("data-grapple-name", style.name || style.path);
+      element.textContent = style.css;
+      (document.head || document.documentElement).appendChild(element);
+    }
   }
 
   function runScripts(payload) {
@@ -1086,18 +1425,133 @@
     // hot reload does not double-fire them.
     G.navigateHandlers = [];
     G.commitHandlers = [];
+    G.busHandlers = {};
+    G.scriptErrors = [];
+    G.moduleCache = {};
+    G.fileMap = {};
+
     var scripts = payload.scripts || [];
     for (var j = 0; j < scripts.length; j++) {
-      var script = scripts[j];
-      try {
-        // eslint-disable-next-line no-new-func
-        var fn = new Function("grapple", script.code + "\n//# sourceURL=grapple://" + script.name);
-        fn(grapple);
-      } catch (error) {
-        console.error("[grapple] failed to run " + script.name, error);
-      }
+      G.fileMap[scripts[j].path || scripts[j].name] = scripts[j];
+    }
+
+    applyStyles(payload.styles || []);
+
+    for (var k = 0; k < scripts.length; k++) {
+      var script = scripts[k];
+      if (script.autoRun === false) continue;
+      if (!matches(script.match, script.exclude)) continue;
+      runAt(script);
     }
   }
+
+  /* ------------------------------------------------------------------ */
+  /* Shared state                                                       */
+  /* ------------------------------------------------------------------ */
+
+  function localStorageKey(key) {
+    return "grapple:" + String(key);
+  }
+
+  function storageGet(key) {
+    if (hostAvailable()) {
+      return hostRequest("storage:get", { key: String(key) }).then(function (value) {
+        return value === null ? undefined : value;
+      });
+    }
+    try {
+      var raw = localStorage.getItem(localStorageKey(key));
+      return Promise.resolve(raw === null ? undefined : JSON.parse(raw));
+    } catch (error) {
+      return Promise.resolve(undefined);
+    }
+  }
+
+  function storageSet(key, value) {
+    if (hostAvailable()) return hostRequest("storage:set", { key: String(key), value: value }).then(function () { return value; });
+    try {
+      localStorage.setItem(localStorageKey(key), JSON.stringify(value));
+    } catch (error) {
+      /* ignore quota/security errors */
+    }
+    return Promise.resolve(value);
+  }
+
+  function storageRemove(key) {
+    if (hostAvailable()) return hostRequest("storage:remove", { key: String(key) }).then(function () { return true; });
+    try {
+      localStorage.removeItem(localStorageKey(key));
+    } catch (error) {
+      /* ignore */
+    }
+    return Promise.resolve(true);
+  }
+
+  function storageClear() {
+    if (hostAvailable()) return hostRequest("storage:clear", {}).then(function () { return true; });
+    try {
+      var keys = [];
+      for (var i = 0; i < localStorage.length; i++) {
+        var key = localStorage.key(i);
+        if (key && key.indexOf("grapple:") === 0) keys.push(key);
+      }
+      for (var j = 0; j < keys.length; j++) localStorage.removeItem(keys[j]);
+    } catch (error) {
+      /* ignore */
+    }
+    return Promise.resolve(true);
+  }
+
+  function storageKeys() {
+    if (hostAvailable()) return hostRequest("storage:keys", {}).then(function (value) { return value || []; });
+    try {
+      var keys = [];
+      for (var i = 0; i < localStorage.length; i++) {
+        var key = localStorage.key(i);
+        if (key && key.indexOf("grapple:") === 0) keys.push(key.slice("grapple:".length));
+      }
+      return Promise.resolve(keys);
+    } catch (error) {
+      return Promise.resolve([]);
+    }
+  }
+
+  function busOn(event, handler) {
+    var name = String(event);
+    if (!G.busHandlers[name]) G.busHandlers[name] = [];
+    G.busHandlers[name].push(handler);
+    return function () {
+      var list = G.busHandlers[name] || [];
+      var index = list.indexOf(handler);
+      if (index >= 0) list.splice(index, 1);
+    };
+  }
+
+  function busEmit(event, value) {
+    var name = String(event);
+    if (hostAvailable()) hostNotify("bus:emit", { event: name, value: value === undefined ? null : value });
+    else window.__grappleBusMessage(name, JSON.stringify(value === undefined ? null : value));
+    return value;
+  }
+
+  var storage = {
+    get: storageGet,
+    set: storageSet,
+    remove: storageRemove,
+    clear: storageClear,
+    keys: storageKeys,
+  };
+
+  var bus = {
+    on: busOn,
+    off: function (event, handler) {
+      var list = G.busHandlers[String(event)] || [];
+      var index = list.indexOf(handler);
+      if (index >= 0) list.splice(index, 1);
+    },
+    emit: busEmit,
+  };
+
 
   var grapple = {
     version: VERSION,
@@ -1113,6 +1567,14 @@
     qa: queryAll,
     log: log,
     devtools: openDevTools,
+    require: function (spec) {
+      return makeRequire("")(spec);
+    },
+    storage: storage,
+    bus: bus,
+    errors: function () {
+      return G.scriptErrors.slice();
+    },
     react: react,
     vue: vue,
     onCleanup: function (fn) {

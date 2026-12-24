@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using Grapple.Core;
 using Grapple.Model;
 
@@ -207,16 +208,192 @@ public static class ProfileStore
         var dir = profile.ResolvedScriptsDir;
         Directory.CreateDirectory(dir);
 
-        if (!Directory.EnumerateFiles(dir, "*.*").Any(f =>
+        if (!Directory.EnumerateFiles(dir, "*.*", SearchOption.AllDirectories).Any(f =>
                 f.EndsWith(".js", StringComparison.OrdinalIgnoreCase) ||
                 f.EndsWith(".cjs", StringComparison.OrdinalIgnoreCase) ||
-                f.EndsWith(".mjs", StringComparison.OrdinalIgnoreCase)))
+                f.EndsWith(".mjs", StringComparison.OrdinalIgnoreCase) ||
+                f.EndsWith(".css", StringComparison.OrdinalIgnoreCase)))
         {
-            File.WriteAllText(Path.Combine(dir, "example.js"), ExampleScript(profile));
+            var template = Path.Combine(Paths.TemplatesDir, "example.js");
+            File.WriteAllText(Path.Combine(dir, "example.js"),
+                File.Exists(template) ? File.ReadAllText(template) : ExampleScript(profile));
         }
 
         var readme = Path.Combine(dir, "README.txt");
-        if (!File.Exists(readme)) File.WriteAllText(readme, ScriptsReadme(profile));
+        if (!File.Exists(readme))
+        {
+            var template = Path.Combine(Paths.TemplatesDir, "README.txt");
+            File.WriteAllText(readme, File.Exists(template) ? File.ReadAllText(template) : ScriptsReadme(profile));
+        }
+    }
+
+    public static string? Backup(Profile profile)
+    {
+        try
+        {
+            var root = Paths.Ensure(Path.Combine(Paths.DataDir, "backups"));
+            var folder = Path.Combine(root, $"{profile.Name}-{DateTime.Now:yyyyMMdd-HHmmss}");
+            Directory.CreateDirectory(folder);
+            try { File.Copy(Paths.ConfigPath(profile.Name), Path.Combine(folder, "config.json"), true); }
+            catch { /* ignore */ }
+            try
+            {
+                var storage = Paths.StoragePath(profile.Name);
+                if (File.Exists(storage)) File.Copy(storage, Path.Combine(folder, "storage.json"), true);
+            }
+            catch { /* ignore */ }
+
+            var scripts = profile.ResolvedScriptsDir;
+            if (Directory.Exists(scripts))
+            {
+                var target = Path.Combine(folder, "scripts");
+                foreach (var file in Directory.EnumerateFiles(scripts, "*", SearchOption.AllDirectories))
+                {
+                    var relative = Path.GetRelativePath(scripts, file);
+                    var destination = Path.Combine(target, relative);
+                    Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                    try { File.Copy(file, destination, true); }
+                    catch { /* skip locked file */ }
+                }
+            }
+            return folder;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public sealed record ImportResult(int Profiles, int Scripts);
+
+    public static void ExportAll(string zipPath)
+    {
+        var temp = Path.Combine(Path.GetTempPath(), "grapple-export-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(temp);
+            var profilesRoot = Path.Combine(temp, "profiles");
+            var scriptsRoot = Path.Combine(temp, "scripts");
+            Directory.CreateDirectory(profilesRoot);
+            Directory.CreateDirectory(scriptsRoot);
+
+            foreach (var profile in LoadAll())
+            {
+                var profileDir = Path.Combine(profilesRoot, profile.Name);
+                Directory.CreateDirectory(profileDir);
+                try { File.Copy(Paths.ConfigPath(profile.Name), Path.Combine(profileDir, "config.json"), true); }
+                catch { /* unreadable profile */ }
+
+                var source = profile.ResolvedScriptsDir;
+                if (!Directory.Exists(source)) continue;
+                var target = Path.Combine(scriptsRoot, profile.Name);
+                foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+                {
+                    var relative = Path.GetRelativePath(source, file);
+                    var destination = Path.Combine(target, relative);
+                    Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                    try { File.Copy(file, destination, true); }
+                    catch { /* skip locked file */ }
+                }
+
+                try
+                {
+                    var storage = Paths.StoragePath(profile.Name);
+                    if (File.Exists(storage))
+                        File.Copy(storage, Path.Combine(profileDir, "storage.json"), true);
+                }
+                catch { /* ignore */ }
+            }
+
+            var manifest = new
+            {
+                format = "grapple",
+                version = Grapple.Injection.Bundle.Version,
+                exportedAt = DateTime.UtcNow.ToString("o"),
+                appCount = LoadAll().Count,
+            };
+            Json.Write(Path.Combine(temp, "manifest.json"), manifest);
+
+            var parent = Path.GetDirectoryName(Path.GetFullPath(zipPath));
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            if (File.Exists(zipPath)) File.Delete(zipPath);
+            ZipFile.CreateFromDirectory(temp, zipPath, CompressionLevel.Optimal, false);
+        }
+        finally
+        {
+            try { Directory.Delete(temp, true); } catch { /* ignore */ }
+        }
+    }
+
+    public static ImportResult ImportAll(string zipPath)
+    {
+        if (!File.Exists(zipPath)) throw new FileNotFoundException("Backup not found.", zipPath);
+        var temp = Path.Combine(Path.GetTempPath(), "grapple-import-" + Guid.NewGuid().ToString("N"));
+        var importedProfiles = 0;
+        var importedScripts = 0;
+        try
+        {
+            Directory.CreateDirectory(temp);
+            ZipFile.ExtractToDirectory(zipPath, temp, true);
+
+            var profilesRoot = Path.Combine(temp, "profiles");
+            var scriptsRoot = Path.Combine(temp, "scripts");
+            if (!Directory.Exists(profilesRoot)) throw new InvalidDataException("This zip has no Grapple profiles.");
+
+            foreach (var sourceDir in Directory.GetDirectories(profilesRoot))
+            {
+                var sourceName = Path.GetFileName(sourceDir);
+                var profile = Json.Read<Profile>(Path.Combine(sourceDir, "config.json"));
+                if (profile is null || string.IsNullOrWhiteSpace(profile.Exe)) continue;
+
+                var existing = Find(profile.Name) ?? LoadAll().FirstOrDefault(item =>
+                    string.Equals(Path.GetFullPath(item.Exe), SafeFullPath(profile.Exe), StringComparison.OrdinalIgnoreCase));
+                var targetName = existing?.Name ?? Paths.Slugify(profile.Name);
+                if (string.IsNullOrWhiteSpace(targetName)) targetName = Paths.Slugify(profile.DisplayName);
+                profile.Name = targetName;
+
+                var existingScripts = existing?.ResolvedScriptsDir;
+                var targetScripts = !string.IsNullOrWhiteSpace(existingScripts)
+                    ? existingScripts
+                    : Paths.DefaultScriptsDir(targetName);
+                Directory.CreateDirectory(targetScripts);
+
+                var sourceScripts = Path.Combine(scriptsRoot, sourceName);
+                if (Directory.Exists(sourceScripts))
+                {
+                    foreach (var file in Directory.EnumerateFiles(sourceScripts, "*", SearchOption.AllDirectories))
+                    {
+                        var relative = Path.GetRelativePath(sourceScripts, file);
+                        var destination = Path.Combine(targetScripts, relative);
+                        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                        try
+                        {
+                            File.Copy(file, destination, true);
+                            importedScripts++;
+                        }
+                        catch { /* skip locked file */ }
+                    }
+                }
+
+                profile.ScriptsDir = targetScripts;
+                Directory.CreateDirectory(Paths.ProfileDir(profile.Name));
+                Save(profile);
+
+                var sourceStorage = Path.Combine(sourceDir, "storage.json");
+                if (File.Exists(sourceStorage))
+                {
+                    try { File.Copy(sourceStorage, Paths.StoragePath(profile.Name), true); }
+                    catch { /* ignore */ }
+                }
+
+                importedProfiles++;
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(temp, true); } catch { /* ignore */ }
+        }
+        return new ImportResult(importedProfiles, importedScripts);
     }
 
     public static void Remove(Profile profile, bool deleteScripts)
@@ -255,10 +432,19 @@ public static class ProfileStore
 
     private static string ExampleScript(Profile profile) =>
         $$"""
-        // {{profile.DisplayName}} — Grapple script
+        // ==Grapple==
+        // @name Example
+        // @match *
+        // @run-at document-start
+        // @order 100
+        // ==/Grapple==
         //
-        // Every .js file in this folder is injected into the app.
-        // Save the file and it reloads instantly (no restart needed).
+        // Every .js file in this folder is injected into the app. Save the file
+        // and it reloads instantly (no restart needed). Subfolders work too.
+        //
+        // Header keys:
+        //   @name, @description, @match, @exclude, @run-at, @order, @enabled,
+        //   @module, @require
 
         grapple.early(() => {
           // Earliest moment (document-start). `document.body` may not exist yet.
@@ -273,9 +459,14 @@ public static class ProfileStore
           grapple.log("route changed", from, "->", to);
         });
 
-        // Helpful helpers:
+        // Helpers:
         //   grapple.css(`.some-class { outline: 2px solid #7c5cff !important; }`);
         //   grapple.when("button.settings", (button) => grapple.log("found", button));
+        //   await grapple.storage.set("theme", "dark");
+        //   const theme = await grapple.storage.get("theme");
+        //   grapple.bus.on("refresh", () => grapple.log("another page asked for a refresh"));
+        //   grapple.bus.emit("refresh");
+        //   const helper = grapple.require("./lib/helper.js");
         //   grapple.react.onCommit(fn)        React apps
         //   grapple.vue.find(name|fn)         Vue component search
         //   grapple.vue.inspect(el)           Vue component ancestry
@@ -289,7 +480,20 @@ public static class ProfileStore
         Grapple scripts for {{profile.DisplayName}}
         ==========================================
 
-        Put any *.js files in this folder. They are injected into the app's pages.
+        Put *.js, *.cjs, *.mjs and *.css files in this folder or a subfolder.
+        JavaScript is injected into the app's matching pages; CSS is added as a
+        style element. A header is optional:
+
+          // ==Grapple==
+          // @name       My script
+          // @match      https://example.com/*
+          // @exclude    https://example.com/ignored
+          // @run-at     document-start | document-end | document-idle | load
+          // @order      100
+          // @enabled    false
+          // @module     true
+          // @require    ./lib/helper.js
+          // ==/Grapple==
 
         Lifecycle:
           grapple.early(fn)        runs as early as possible (document-start)
@@ -303,15 +507,22 @@ public static class ProfileStore
           grapple.q(sel)           first match, or null
           grapple.qa(sel)          all matches as an array
           grapple.when(sel, fn)    wait for the first match, once
-          grapple.react.*          React fiber access (roots, find, onCommit, propsOf)
+          grapple.storage.*        shared key/value store for all app pages
+          grapple.bus.*            cross-page events
+          grapple.require(path)    CommonJS-style modules with module.exports
+          grapple.react.*          React fiber access
           grapple.vue.*            Vue component search, state, hooks, listeners
           grapple.log(...)         write to the page console
           grapple.devtools()       open DevTools
+          grapple.errors()         errors captured in this page
 
         Tips:
           - F12 opens DevTools while the app is running.
           - Saving a file applies it immediately.
-          - Use the Grapple window to change URL filters or logging.
+          - Use the Grapple window to change URL filters, logging, safe mode,
+            script toggles, and to open the page/log manager.
+          - The page manager can reload one page, open the correct DevTools
+            target, or reload every page.
           - grapple.log also reaches the Grapple log when "Log page console
             messages" is enabled in App settings.
         """;

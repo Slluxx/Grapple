@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Grapple.Core;
+using Grapple.Injection;
 using Grapple.Model;
 using Grapple.Services;
 
@@ -10,8 +11,14 @@ public sealed class MainForm : Form
     private FlowLayoutPanel _list = null!;
     private Panel _empty = null!;
     private Label _footerStatus = null!;
+    private Label _emptyTitle = null!;
+    private Label _emptyText = null!;
     private Button _addButton = null!;
     private Button _dataButton = null!;
+    private Button _importButton = null!;
+    private Button _exportButton = null!;
+    private TextBox _search = null!;
+    private ComboBox _groupFilter = null!;
     private readonly Icon _appIcon;
     private readonly System.Windows.Forms.Timer _timer;
     private readonly Dictionary<string, AppCard> _cards = new(StringComparer.OrdinalIgnoreCase);
@@ -39,6 +46,7 @@ public sealed class MainForm : Form
         Icon = _appIcon;
 
         BuildUi();
+        Shown += (_, _) => _addButton.Focus();
 
         if (single is not null)
         {
@@ -79,9 +87,9 @@ public sealed class MainForm : Form
             Margin = new Padding(0),
             Padding = new Padding(0),
         };
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 92));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 100));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
         Controls.Add(root);
 
         // -- header -------------------------------------------------------
@@ -94,16 +102,42 @@ public sealed class MainForm : Form
 
         var title = Theme.Label("Grapple", 18f, Theme.Text, FontStyle.Bold);
         title.Location = new Point(24, 14);
-        var subtitle = Theme.Label("Set up once. Every normal launch is injected.", 9f, Theme.Muted);
+        var subtitle = Theme.Label($"Set up once. Every normal launch is injected.  ·  v{Bundle.Version}", 9f, Theme.Muted);
         subtitle.Location = new Point(26, 50);
 
         _addButton = Theme.Button("+  Add app", Color.White, Theme.Accent, 118, 36, bold: true);
         _addButton.Click += (_, _) => AddApp();
         _addButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
 
+        _search = new TextBox
+        {
+            PlaceholderText = "Search apps…",
+            BackColor = Theme.Surface,
+            ForeColor = Theme.Text,
+            BorderStyle = BorderStyle.FixedSingle,
+            Font = Theme.Ui(9f),
+            Location = new Point(26, 71),
+            Width = 250,
+        };
+        _search.TextChanged += (_, _) => RebuildCards();
+
+        _groupFilter = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Theme.Surface,
+            ForeColor = Theme.Text,
+            Font = Theme.Ui(9f),
+            Location = new Point(286, 70),
+            Width = 150,
+        };
+        _groupFilter.SelectedIndexChanged += (_, _) => RebuildCards();
+
         header.Controls.Add(title);
         header.Controls.Add(subtitle);
         header.Controls.Add(_addButton);
+        header.Controls.Add(_search);
+        header.Controls.Add(_groupFilter);
         header.Resize += (_, _) =>
             _addButton.Location = new Point(Math.Max(24, header.Width - _addButton.Width - 24), 26);
 
@@ -153,12 +187,24 @@ public sealed class MainForm : Form
         _dataButton.Font = Theme.Ui(8.5f);
         _dataButton.Click += (_, _) => OpenFolder(Paths.DataDir);
 
+        _exportButton = Theme.Button("Export", Theme.Muted, Theme.Background, 72, 26);
+        _exportButton.Font = Theme.Ui(8.5f);
+        _exportButton.Click += (_, _) => ExportApps();
+
+        _importButton = Theme.Button("Import", Theme.Muted, Theme.Background, 72, 26);
+        _importButton.Font = Theme.Ui(8.5f);
+        _importButton.Click += (_, _) => ImportApps();
+
         footer.Controls.Add(_footerStatus);
         footer.Controls.Add(_dataButton);
+        footer.Controls.Add(_exportButton);
+        footer.Controls.Add(_importButton);
         footer.Resize += (_, _) =>
         {
             _dataButton.Location = new Point(Math.Max(80, footer.Width - _dataButton.Width - 24), 11);
-            _footerStatus.Width = Math.Max(100, _dataButton.Left - 40);
+            _exportButton.Location = new Point(Math.Max(4, _dataButton.Left - _exportButton.Width - 6), 11);
+            _importButton.Location = new Point(Math.Max(4, _exportButton.Left - _importButton.Width - 6), 11);
+            _footerStatus.Width = Math.Max(100, _importButton.Left - 40);
         };
 
         root.Controls.Add(header, 0, 0);
@@ -182,6 +228,7 @@ public sealed class MainForm : Form
 
         var title = Theme.Label("No apps yet", 14f, Theme.Text, FontStyle.Bold);
         title.Location = new Point(28, 26);
+        _emptyTitle = title;
 
         var text = Theme.Label(
             "Add a compiled desktop app (Electron or Tauri/WebView2).\n" +
@@ -189,6 +236,7 @@ public sealed class MainForm : Form
             "normally — your scripts load every time.",
             9f, Theme.Muted);
         text.Location = new Point(30, 58);
+        _emptyText = text;
 
         var add = Theme.Button("+  Add your first app", Color.White, Theme.Accent, 170, 36, bold: true);
         add.Location = new Point(28, 138);
@@ -215,18 +263,54 @@ public sealed class MainForm : Form
             catch (Exception ex) { AppLog.Warn($"refresh {profile.Name}: {ex.Message}"); }
         }
 
+        RefreshGroupFilter();
         RebuildCards();
+    }
+
+    private void RefreshGroupFilter()
+    {
+        if (_groupFilter is null) return;
+        var selected = _groupFilter.SelectedItem as string ?? "All groups";
+        var groups = _profiles
+            .Select(profile => profile.Group?.Trim() ?? "")
+            .Where(group => group.Length > 0)
+            .Distinct(StringComparer.CurrentCultureIgnoreCase)
+            .OrderBy(group => group, StringComparer.CurrentCultureIgnoreCase)
+            .ToList();
+        _groupFilter.BeginUpdate();
+        _groupFilter.Items.Clear();
+        _groupFilter.Items.Add("All groups");
+        foreach (var group in groups) _groupFilter.Items.Add(group);
+        _groupFilter.SelectedItem = _groupFilter.Items.Contains(selected) ? selected : "All groups";
+        _groupFilter.EndUpdate();
+    }
+
+    private List<Profile> VisibleProfiles()
+    {
+        var query = _search?.Text?.Trim() ?? "";
+        var group = _groupFilter?.SelectedItem as string ?? "All groups";
+        return _profiles.Where(profile =>
+        {
+            if (group != "All groups" && !string.Equals(profile.Group ?? "", group, StringComparison.CurrentCultureIgnoreCase))
+                return false;
+            if (query.Length == 0) return true;
+            return profile.DisplayName.Contains(query, StringComparison.CurrentCultureIgnoreCase) ||
+                   profile.Name.Contains(query, StringComparison.CurrentCultureIgnoreCase) ||
+                   profile.Exe.Contains(query, StringComparison.CurrentCultureIgnoreCase) ||
+                   (profile.Group ?? "").Contains(query, StringComparison.CurrentCultureIgnoreCase);
+        }).ToList();
     }
 
     private void RebuildCards()
     {
         if (IsDisposed) return;
+        var visible = VisibleProfiles();
         _list.SuspendLayout();
         foreach (Control control in _list.Controls) control.Dispose();
         _list.Controls.Clear();
         _cards.Clear();
 
-        foreach (var profile in _profiles)
+        foreach (var profile in visible)
         {
             var card = new AppCard(profile);
             WireCard(card);
@@ -236,8 +320,18 @@ public sealed class MainForm : Form
 
         _list.ResumeLayout();
         ResizeCards();
-        _empty.Visible = _profiles.Count == 0;
-        _list.Visible = _profiles.Count > 0;
+        _empty.Visible = visible.Count == 0;
+        _list.Visible = visible.Count > 0;
+        if (_emptyTitle is not null)
+        {
+            var searching = _profiles.Count > 0;
+            _emptyTitle.Text = searching ? "No matching apps" : "No apps yet";
+            _emptyText.Text = searching
+                ? "Try a different search or choose another group."
+                : "Add a compiled desktop app (Electron or Tauri/WebView2).\n" +
+                  "Choose a one-time attachment method, then launch the app\n" +
+                  "normally — your scripts load every time.";
+        }
         UpdateStatuses();
     }
 
@@ -252,7 +346,50 @@ public sealed class MainForm : Form
         card.UninstallRequested += OnUninstall;
         card.ToggleRequested += OnToggle;
         card.OpenScriptsRequested += c => OpenFolder(c.Profile.ResolvedScriptsDir);
-        card.OpenLogRequested += c => OpenFile(Paths.LogPath(c.Profile.Name));
+        card.OpenLogRequested += c => OnRuntime(c, "log");
+        card.RuntimeRequested += c => OnRuntime(c, "scripts");
+        card.SafeModeRequested += OnSafeMode;
+        card.LocateRequested += OnLocate;
+    }
+
+    private void OnLocate(AppCard card)
+    {
+        var profile = card.Profile;
+        using var dialog = new OpenFileDialog
+        {
+            Title = "Locate " + profile.DisplayName,
+            Filter = "Applications (*.exe)|*.exe",
+            CheckFileExists = true,
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        profile.Exe = dialog.FileName;
+        profile.InstallDir = Path.GetDirectoryName(dialog.FileName);
+        ProfileStore.Save(profile);
+        card.RefreshProfile();
+        Injector.Refresh(profile);
+        UpdateStatuses();
+        SetNotice($"{profile.DisplayName} now points to {dialog.FileName}.");
+    }
+
+    private void OnRuntime(AppCard card, string tab)
+    {
+        using var dialog = new RuntimeForm(card.Profile, tab);
+        dialog.ShowDialog(this);
+        card.RefreshProfile();
+        UpdateStatuses();
+    }
+
+    private void OnSafeMode(AppCard card)
+    {
+        var profile = card.Profile;
+        profile.SafeMode = !profile.SafeMode;
+        ProfileStore.Save(profile);
+        ControlStore.Send(profile, "reload-scripts");
+        card.RefreshProfile();
+        SetNotice(profile.SafeMode
+            ? $"{profile.DisplayName}: safe mode on; scripts are disabled."
+            : $"{profile.DisplayName}: safe mode off.");
+        UpdateStatuses();
     }
 
     private void ResizeCards()
@@ -295,6 +432,13 @@ public sealed class MainForm : Form
 
             card.SetRunning(running);
 
+            if (!File.Exists(profile.Exe))
+            {
+                card.SetStatus("App not found · use the menu to locate it", Theme.Warning);
+                _lastInjected[profile.Name] = false;
+                continue;
+            }
+
             var installed = Injector.IsInstalled(profile);
             if (installed && profile.Disabled)
             {
@@ -306,8 +450,13 @@ public sealed class MainForm : Form
                 var pages = CountInjectedPages(profile, state);
                 if (pages > 0)
                 {
-                    card.SetStatus($"Injected · {pages} page{(pages == 1 ? "" : "s")}", Theme.Success);
-                    _lastInjected[profile.Name] = true;
+                    var errors = state.ScriptErrors.Count;
+                    var suffix = profile.SafeMode
+                        ? " · safe mode"
+                        : errors > 0 ? $" · {errors} error{(errors == 1 ? "" : "s")}" : "";
+                    card.SetStatus($"Injected · {pages} page{(pages == 1 ? "" : "s")}{suffix}",
+                        profile.SafeMode ? Theme.Warning : errors > 0 ? Theme.Warning : Theme.Success);
+                    _lastInjected[profile.Name] = !profile.SafeMode && errors == 0;
                 }
                 else if (!string.IsNullOrWhiteSpace(state.Error))
                 {
@@ -525,12 +674,16 @@ public sealed class MainForm : Form
 
     private void OnSettings(AppCard card)
     {
-        using var dialog = new SettingsForm(card.Profile);
+        var profile = card.Profile;
+        using var dialog = new SettingsForm(profile);
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
 
+        ControlStore.Send(profile, "reload-scripts");
         card.RefreshProfile();
+        RefreshGroupFilter();
+        RebuildCards();
         UpdateStatuses();
-        SetNotice("Settings saved · restart the app to apply page filters.");
+        SetNotice("Settings saved; page filters apply after a reload or restart.");
     }
 
     private void OnRemove(AppCard card)
@@ -555,11 +708,15 @@ public sealed class MainForm : Form
                 Thread.Sleep(400);
             }
 
+            var backup = ProfileStore.Backup(profile);
             if (Injector.HasMethod(profile)) Injector.Uninstall(profile);
             ProfileStore.Remove(profile, deleteScripts);
             _profiles = ProfileStore.LoadAll();
+            RefreshGroupFilter();
             RebuildCards();
-            SetNotice($"{profile.DisplayName} removed.");
+            SetNotice(backup is null
+                ? $"{profile.DisplayName} removed."
+                : $"{profile.DisplayName} removed · backup: {backup}");
         }
         catch (OperationCanceledException)
         {
@@ -573,6 +730,51 @@ public sealed class MainForm : Form
         finally
         {
             _busy.Remove(profile.Name);
+        }
+    }
+
+    private void ExportApps()
+    {
+        using var dialog = new SaveFileDialog
+        {
+            Title = "Export Grapple apps and scripts",
+            Filter = "Grapple bundle (*.grapple.zip)|*.grapple.zip|Zip archive (*.zip)|*.zip",
+            FileName = "grapple-backup.grapple.zip",
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            ProfileStore.ExportAll(dialog.FileName);
+            SetNotice("Exported apps and scripts.");
+            AppLog.Info("exported apps and scripts");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "Export failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private void ImportApps()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Title = "Import Grapple apps and scripts",
+            Filter = "Grapple bundle (*.grapple.zip;*.zip)|*.grapple.zip;*.zip|All files (*.*)|*.*",
+            CheckFileExists = true,
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            var result = ProfileStore.ImportAll(dialog.FileName);
+            _profiles = ProfileStore.LoadAll();
+            RefreshGroupFilter();
+            RebuildCards();
+            SetNotice($"Imported {result.Profiles} app(s) and {result.Scripts} script file(s).");
+            AppLog.Info($"imported {result.Profiles} app(s)");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "Import failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -617,6 +819,7 @@ public sealed class MainForm : Form
             ProfileStore.SeedScripts(profile);
 
             _profiles = ProfileStore.LoadAll();
+            RefreshGroupFilter();
             RebuildCards();
 
             SetNotice(created
