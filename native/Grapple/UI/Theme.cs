@@ -76,6 +76,30 @@ public static class Theme
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetWindowTheme(IntPtr hwnd, string? appName, string? idList);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam);
+
+    private const int LvmGetHeader = 0x1000 + 31;
+
+    /// <summary>Use the dark native scrollbars and column header when Windows supports them.</summary>
+    public static void DarkListView(ListView view)
+    {
+        try
+        {
+            if (!view.IsHandleCreated) return;
+            SetWindowTheme(view.Handle, "DarkMode_Explorer", null);
+            var header = SendMessage(view.Handle, LvmGetHeader, IntPtr.Zero, IntPtr.Zero);
+            if (header != IntPtr.Zero) SetWindowTheme(header, "DarkMode_ItemsView", null);
+        }
+        catch
+        {
+            // older Windows versions can keep the light header
+        }
+    }
+
     public static void DarkTitleBar(Form form)
     {
         try

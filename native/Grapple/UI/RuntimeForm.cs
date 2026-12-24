@@ -12,7 +12,9 @@ namespace Grapple.UI;
 public sealed class RuntimeForm : Form
 {
     private readonly Profile _profile;
-    private readonly TabControl _tabs;
+    private readonly Button[] _tabButtons;
+    private readonly Panel[] _tabViews;
+    private int _tabIndex;
     private readonly ListView _scripts;
     private readonly ListView _pages;
     private readonly TextBox _log;
@@ -34,7 +36,7 @@ public sealed class RuntimeForm : Form
         ClientSize = new Size(980, 640);
         MinimumSize = new Size(760, 500);
 
-        var header = new Panel { Dock = DockStyle.Top, Height = 58, BackColor = Theme.Background };
+        var header = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Background };
         var title = Theme.Label(profile.DisplayName, 13f, Theme.Text, FontStyle.Bold);
         title.AutoSize = false;
         title.AutoEllipsis = true;
@@ -42,12 +44,17 @@ public sealed class RuntimeForm : Form
         title.Width = 700;
         title.Height = 22;
         var subtitle = Theme.Label(profile.ResolvedScriptsDir, 8.5f, Theme.Muted);
-        subtitle.Location = new Point(22, 34);
+        subtitle.Location = new Point(20, 34);
         subtitle.AutoSize = false;
         subtitle.AutoEllipsis = true;
         subtitle.Width = 600;
         header.Controls.Add(title);
         header.Controls.Add(subtitle);
+        header.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.Border);
+            e.Graphics.DrawLine(pen, 0, header.Height - 1, header.Width, header.Height - 1);
+        };
 
         _safeMode = new CheckBox
         {
@@ -70,17 +77,48 @@ public sealed class RuntimeForm : Form
             subtitle.Width = width;
         };
 
-        _tabs = new TabControl
+        var nav = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Background };
+        nav.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.Border);
+            e.Graphics.DrawLine(pen, 0, nav.Height - 1, nav.Width, nav.Height - 1);
+        };
+        var tabNames = new[] { "Scripts", "Pages", "Log" };
+        _tabButtons = new Button[tabNames.Length];
+        for (var index = 0; index < tabNames.Length; index++)
+        {
+            var tabIndex = index;
+            var button = new Button
+            {
+                Text = tabNames[index],
+                Location = new Point(20 + index * 90, 7),
+                Size = new Size(82, 30),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Theme.Background,
+                ForeColor = Theme.Muted,
+                Font = Theme.Ui(9.5f),
+                Cursor = Cursors.Hand,
+                TabStop = false,
+                UseVisualStyleBackColor = false,
+            };
+            button.FlatAppearance.BorderSize = 0;
+            button.FlatAppearance.MouseOverBackColor = Theme.Surface;
+            button.FlatAppearance.MouseDownBackColor = Theme.SurfaceRaised;
+            button.Click += (_, _) => ShowTab(tabIndex);
+            nav.Controls.Add(button);
+            _tabButtons[index] = button;
+        }
+
+        var body = new Panel
         {
             Dock = DockStyle.Fill,
-            Font = Theme.Ui(9.5f),
+            BackColor = Theme.Background,
+            Padding = new Padding(20, 14, 20, 12),
         };
-        _tabs.DrawMode = TabDrawMode.OwnerDrawFixed;
-        _tabs.DrawItem += DrawTab;
-
-        var scriptsTab = new TabPage("Scripts") { BackColor = Theme.Background };
-        var pagesTab = new TabPage("Pages") { BackColor = Theme.Background };
-        var logTab = new TabPage("Log") { BackColor = Theme.Background };
+        var scriptsView = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Background };
+        var pagesView = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Background };
+        var logView = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Background };
+        _tabViews = new[] { scriptsView, pagesView, logView };
 
         _scripts = MakeList();
         _scripts.CheckBoxes = true;
@@ -91,11 +129,13 @@ public sealed class RuntimeForm : Form
         _scripts.Columns.Add("Match", 230);
         _scripts.Columns.Add("Last error", 160);
         _scripts.ItemChecked += ScriptChecked;
+        _scripts.Resize += (_, _) => FitScriptColumns();
 
         _scriptSummary = Theme.Label("", 8.5f, Theme.Muted);
         _scriptSummary.Dock = DockStyle.Bottom;
-        _scriptSummary.Height = 22;
-        _scriptSummary.Padding = new Padding(6, 4, 0, 0);
+        _scriptSummary.Height = 24;
+        _scriptSummary.Padding = new Padding(0, 6, 0, 0);
+        _scriptSummary.AutoEllipsis = true;
 
         var scriptButtons = new FlowLayoutPanel
         {
@@ -104,7 +144,7 @@ public sealed class RuntimeForm : Form
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
             BackColor = Theme.Background,
-            Padding = new Padding(4, 5, 0, 0),
+            Padding = new Padding(0, 5, 0, 0),
         };
         scriptButtons.Controls.Add(Button("Rescan", RescanScripts));
         scriptButtons.Controls.Add(Button("Open folder", () => OpenFolder(_profile.ResolvedScriptsDir)));
@@ -117,20 +157,22 @@ public sealed class RuntimeForm : Form
             SetNotice("Reload requested.");
         }));
 
-        scriptsTab.Controls.Add(_scripts);
-        scriptsTab.Controls.Add(scriptButtons);
-        scriptsTab.Controls.Add(_scriptSummary);
+        scriptsView.Controls.Add(_scripts);
+        scriptsView.Controls.Add(scriptButtons);
+        scriptsView.Controls.Add(_scriptSummary);
 
         _pages = MakeList();
         _pages.Columns.Add("Title", 180);
         _pages.Columns.Add("URL", 520);
         _pages.Columns.Add("State", 140);
         _pages.DoubleClick += (_, _) => OpenSelectedPage();
+        _pages.Resize += (_, _) => FitPageColumns();
 
         _pageSummary = Theme.Label("", 8.5f, Theme.Muted);
         _pageSummary.Dock = DockStyle.Bottom;
-        _pageSummary.Height = 22;
-        _pageSummary.Padding = new Padding(6, 4, 0, 0);
+        _pageSummary.Height = 24;
+        _pageSummary.Padding = new Padding(0, 6, 0, 0);
+        _pageSummary.AutoEllipsis = true;
 
         var pageButtons = new FlowLayoutPanel
         {
@@ -139,7 +181,7 @@ public sealed class RuntimeForm : Form
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
             BackColor = Theme.Background,
-            Padding = new Padding(4, 5, 0, 0),
+            Padding = new Padding(0, 5, 0, 0),
         };
         pageButtons.Controls.Add(Button("Refresh", RefreshPages));
         pageButtons.Controls.Add(Button("Open DevTools", OpenSelectedPage));
@@ -150,9 +192,9 @@ public sealed class RuntimeForm : Form
             SetNotice("All pages will reload.");
         }));
 
-        pagesTab.Controls.Add(_pages);
-        pagesTab.Controls.Add(pageButtons);
-        pagesTab.Controls.Add(_pageSummary);
+        pagesView.Controls.Add(_pages);
+        pagesView.Controls.Add(pageButtons);
+        pagesView.Controls.Add(_pageSummary);
 
         _log = new TextBox
         {
@@ -173,78 +215,132 @@ public sealed class RuntimeForm : Form
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
             BackColor = Theme.Background,
-            Padding = new Padding(4, 5, 0, 0),
+            Padding = new Padding(0, 5, 0, 0),
         };
         logButtons.Controls.Add(Button("Refresh", LoadLog));
         logButtons.Controls.Add(Button("Open log file", () => OpenFile(Paths.LogPath(_profile.Name))));
         logButtons.Controls.Add(Button("Open app folder", () => OpenFolder(Path.GetDirectoryName(_profile.Exe) ?? Paths.DataDir)));
-        logTab.Controls.Add(_log);
-        logTab.Controls.Add(logButtons);
+        logView.Controls.Add(_log);
+        logView.Controls.Add(logButtons);
 
-        _tabs.TabPages.Add(scriptsTab);
-        _tabs.TabPages.Add(pagesTab);
-        _tabs.TabPages.Add(logTab);
-        _tabs.SelectedIndex = initialTab.Equals("pages", StringComparison.OrdinalIgnoreCase)
+        body.Controls.Add(scriptsView);
+        body.Controls.Add(pagesView);
+        body.Controls.Add(logView);
+
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = Theme.Background,
+            ColumnCount = 1,
+            RowCount = 3,
+        };
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58f));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44f));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+        root.Controls.Add(header, 0, 0);
+        root.Controls.Add(nav, 0, 1);
+        root.Controls.Add(body, 0, 2);
+        Controls.Add(root);
+
+        _tabIndex = initialTab.Equals("pages", StringComparison.OrdinalIgnoreCase)
             ? 1
             : initialTab.Equals("log", StringComparison.OrdinalIgnoreCase) ? 2 : 0;
-        _tabs.SelectedIndexChanged += (_, _) => OnTabChanged();
-
-        Controls.Add(_tabs);
-        Controls.Add(header);
+        ShowTab(_tabIndex);
 
         _timer = new System.Windows.Forms.Timer { Interval = 1000 };
         _timer.Tick += (_, _) => OnTick();
         _timer.Start();
-
-        RescanScripts();
-        RefreshPages();
-        LoadLog();
     }
 
-    private static ListView MakeList() => new()
+    private static ListView MakeList()
     {
-        Dock = DockStyle.Fill,
-        View = View.Details,
-        FullRowSelect = true,
-        GridLines = false,
-        HideSelection = false,
-        MultiSelect = false,
-        BackColor = Theme.Surface,
-        ForeColor = Theme.Text,
-        BorderStyle = BorderStyle.None,
-        Font = Theme.Ui(8.7f),
-        HeaderStyle = ColumnHeaderStyle.Nonclickable,
-    };
+        var list = new ListView
+        {
+            Dock = DockStyle.Fill,
+            View = View.Details,
+            FullRowSelect = true,
+            GridLines = false,
+            HideSelection = false,
+            MultiSelect = false,
+            BackColor = Theme.Surface,
+            ForeColor = Theme.Text,
+            BorderStyle = BorderStyle.None,
+            Font = Theme.Ui(8.7f),
+            HeaderStyle = ColumnHeaderStyle.Nonclickable,
+            OwnerDraw = true,
+        };
+        list.HandleCreated += (_, _) => Theme.DarkListView(list);
+        list.DrawColumnHeader += (_, e) =>
+        {
+            using var background = new SolidBrush(Theme.SurfaceRaised);
+            e.Graphics.FillRectangle(background, e.Bounds);
+            using var border = new Pen(Theme.Border);
+            e.Graphics.DrawLine(border, e.Bounds.Left, e.Bounds.Bottom - 1,
+                e.Bounds.Right, e.Bounds.Bottom - 1);
+            var textBounds = new Rectangle(e.Bounds.Left + 7, e.Bounds.Top,
+                Math.Max(0, e.Bounds.Width - 14), e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics, e.Header?.Text ?? "", list.Font, textBounds,
+                Theme.Muted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        };
+        list.DrawItem += (_, e) => e.DrawDefault = true;
+        list.DrawSubItem += (_, e) => e.DrawDefault = true;
+        return list;
+    }
 
     private static Button Button(string text, Action action)
     {
         var button = Theme.Button(text, Theme.Text, Theme.SurfaceRaised, 108, 28);
+        button.Margin = new Padding(0, 0, 8, 0);
         button.Click += (_, _) => action();
         return button;
     }
 
-    private void DrawTab(object? sender, DrawItemEventArgs e)
+    private void FitScriptColumns()
     {
-        var page = _tabs.TabPages[e.Index];
-        var selected = e.Index == _tabs.SelectedIndex;
-        using var background = new SolidBrush(selected ? Theme.SurfaceRaised : Theme.Background);
-        e.Graphics.FillRectangle(background, e.Bounds);
-        TextRenderer.DrawText(e.Graphics, page.Text, _tabs.Font, e.Bounds,
-            selected ? Theme.Text : Theme.Muted,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        if (_scripts.Columns.Count != 6 || _scripts.ClientSize.Width < 240) return;
+        var available = _scripts.ClientSize.Width - 20;
+        var rest = available - 32 - 70;
+        var script = Math.Max(140, (int)(rest * 0.22));
+        var file = Math.Max(160, (int)(rest * 0.24));
+        var match = Math.Max(150, (int)(rest * 0.28));
+        var error = Math.Max(80, rest - script - file - match);
+        _scripts.Columns[1].Width = script;
+        _scripts.Columns[2].Width = file;
+        _scripts.Columns[3].Width = 70;
+        _scripts.Columns[4].Width = match;
+        _scripts.Columns[5].Width = error;
     }
 
-    private void OnTabChanged()
+    private void FitPageColumns()
     {
-        if (_tabs.SelectedIndex == 1) RefreshPages();
-        if (_tabs.SelectedIndex == 2) LoadLog();
-        if (_tabs.SelectedIndex == 0) RescanScripts();
+        if (_pages.Columns.Count != 3 || _pages.ClientSize.Width < 240) return;
+        var available = _pages.ClientSize.Width - 20;
+        _pages.Columns[0].Width = 200;
+        _pages.Columns[1].Width = Math.Max(220, available - 200 - 140);
+        _pages.Columns[2].Width = 140;
+    }
+
+    private void ShowTab(int index)
+    {
+        if (index < 0 || index >= _tabViews.Length) return;
+        _tabIndex = index;
+        for (var i = 0; i < _tabViews.Length; i++)
+        {
+            var selected = i == index;
+            _tabViews[i].Visible = selected;
+            _tabButtons[i].BackColor = selected ? Theme.SurfaceRaised : Theme.Background;
+            _tabButtons[i].ForeColor = selected ? Theme.Text : Theme.Muted;
+        }
+        if (index == 0) RescanScripts();
+        else if (index == 1) RefreshPages();
+        else LoadLog();
     }
 
     private void OnTick()
     {
-        if (_tabs.SelectedIndex == 1) RefreshPages();
-        else if (_tabs.SelectedIndex == 2) LoadLog();
+        if (_tabIndex == 1) RefreshPages();
+        else if (_tabIndex == 2) LoadLog();
     }
 
     private void RescanScripts()
@@ -276,8 +372,8 @@ public sealed class RuntimeForm : Form
 
             var enabled = scripts.Count(script => script.Enabled);
             _scriptSummary.Text = scripts.Count == 0
-                ? "No scripts yet. Create one or drop a .js / .css file into the folder."
-                : $"{enabled} of {scripts.Count} enabled · run-at, @match and @require are read from a // ==Grapple== header";
+                ? "No scripts yet. Add one or drop a .js / .css file into the folder."
+                : $"{enabled} of {scripts.Count} enabled";
             if (_safeMode.Checked != _profile.SafeMode) _safeMode.Checked = _profile.SafeMode;
         }
         finally
@@ -482,6 +578,10 @@ public sealed class RuntimeForm : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+        FitScriptColumns();
+        FitPageColumns();
+        Theme.DarkListView(_scripts);
+        Theme.DarkListView(_pages);
         _ready = true;
     }
 

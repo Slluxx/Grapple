@@ -43,11 +43,11 @@ public sealed class MethodForm : Form
         var subtitle = Theme.Label(
             "Choose once. After this, the app is injected every time it starts normally.",
             9f, Theme.Muted);
-        subtitle.Location = new Point(25, 48);
+        subtitle.Location = new Point(24, 48);
         Controls.Add(subtitle);
 
         _hookPanel = MakePanel(86);
-        _shimPanel = MakePanel(244);
+        _shimPanel = MakePanel(254);
 
         _hook = MakeRadio(_hookPanel, "Windows launch hook" + (recommendHook ? "  (recommended)" : ""));
         _shim = MakeRadio(_shimPanel, "DLL shim" +
@@ -61,7 +61,7 @@ public sealed class MethodForm : Form
                 : "Nothing is added to the app's own folder."));
         AddDescription(_shimPanel,
             plan is null
-                ? "Not available for this app.\n" + reason
+                ? reason
                 : "No administrator permission needed. Adds one small compatibility\n" +
                   "file to the app folder. A large app update can remove it; open\n" +
                   "Grapple once afterwards and it repairs itself.");
@@ -71,7 +71,7 @@ public sealed class MethodForm : Form
                 ? "Also works with Electron apps that start helper processes."
                 : "Best choice for WebView2 / Tauri apps.",
             8f, Theme.Muted);
-        hookDetail.Location = new Point(38, 118);
+        hookDetail.Location = new Point(36, 118);
         hookDetail.AutoSize = false;
         hookDetail.Width = 580;
         hookDetail.Height = 16;
@@ -79,20 +79,23 @@ public sealed class MethodForm : Form
         _hookPanel.Controls.Add(hookDetail);
 
         var shimDetail = Theme.Label(
-            plan is null ? "Shim unavailable" : plan.DllName,
+            plan is null ? "Unavailable for this app" : plan.DllName,
             8.5f, plan is null ? Theme.Warning : Theme.Muted);
-        shimDetail.Location = new Point(38, 118);
+        shimDetail.Location = new Point(36, 118);
         _shimPanel.Controls.Add(shimDetail);
 
-        var detail = Theme.Label(
-            _shimReason ?? "",
-            8f, Theme.Muted);
-        detail.Location = new Point(38, 136);
-        detail.AutoSize = false;
-        detail.Width = 580;
-        detail.Height = 16;
-        detail.AutoEllipsis = true;
-        _shimPanel.Controls.Add(detail);
+        if (plan is not null)
+        {
+            var detail = Theme.Label(
+                _shimReason ?? "",
+                8f, Theme.Muted);
+            detail.Location = new Point(36, 136);
+            detail.AutoSize = false;
+            detail.Width = 580;
+            detail.Height = 16;
+            detail.AutoEllipsis = true;
+            _shimPanel.Controls.Add(detail);
+        }
 
         _shim.Enabled = plan is not null;
         var current = profile.Method;
@@ -114,7 +117,7 @@ public sealed class MethodForm : Form
         var note = Theme.Label(
             "You can switch methods later from the app's menu. Your scripts are never touched.",
             8.5f, Theme.Muted);
-        note.Location = new Point(26, 414);
+        note.Location = new Point(24, 424);
         Controls.Add(note);
 
         if (HookInstaller.HasForeignDebugger(profile))
@@ -122,17 +125,17 @@ public sealed class MethodForm : Form
             var warning = Theme.Label(
                 "This app already has another debugger set. Installing replaces it and restores it on removal.",
                 8.5f, Theme.Warning);
-            warning.Location = new Point(26, 440);
+            warning.Location = new Point(24, 450);
             Controls.Add(warning);
         }
 
         var install = Theme.Button("Install", Color.White, Theme.Accent, 100, 34, bold: true);
-        install.Location = new Point(430, 506);
+        install.Location = new Point(446, 506);
         install.Click += (_, _) => Confirm();
         Controls.Add(install);
 
         var cancel = Theme.Button("Cancel", Theme.Text, Theme.SurfaceRaised, 100, 34);
-        cancel.Location = new Point(540, 506);
+        cancel.Location = new Point(556, 506);
         cancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
         Controls.Add(cancel);
 

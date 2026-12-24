@@ -18,7 +18,8 @@ public sealed class MainForm : Form
     private Button _importButton = null!;
     private Button _exportButton = null!;
     private TextBox _search = null!;
-    private ComboBox _groupFilter = null!;
+    private Button _groupFilter = null!;
+    private string _group = "All groups";
     private readonly Icon _appIcon;
     private readonly System.Windows.Forms.Timer _timer;
     private readonly Dictionary<string, AppCard> _cards = new(StringComparer.OrdinalIgnoreCase);
@@ -103,7 +104,7 @@ public sealed class MainForm : Form
         var title = Theme.Label("Grapple", 18f, Theme.Text, FontStyle.Bold);
         title.Location = new Point(24, 14);
         var subtitle = Theme.Label($"Set up once. Every normal launch is injected.  ·  v{Bundle.Version}", 9f, Theme.Muted);
-        subtitle.Location = new Point(26, 50);
+        subtitle.Location = new Point(24, 50);
 
         _addButton = Theme.Button("+  Add app", Color.White, Theme.Accent, 118, 36, bold: true);
         _addButton.Click += (_, _) => AddApp();
@@ -116,22 +117,20 @@ public sealed class MainForm : Form
             ForeColor = Theme.Text,
             BorderStyle = BorderStyle.FixedSingle,
             Font = Theme.Ui(9f),
-            Location = new Point(26, 71),
+            Location = new Point(24, 70),
             Width = 250,
         };
         _search.TextChanged += (_, _) => RebuildCards();
 
-        _groupFilter = new ComboBox
-        {
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            FlatStyle = FlatStyle.Flat,
-            BackColor = Theme.Surface,
-            ForeColor = Theme.Text,
-            Font = Theme.Ui(9f),
-            Location = new Point(286, 70),
-            Width = 150,
-        };
-        _groupFilter.SelectedIndexChanged += (_, _) => RebuildCards();
+        _groupFilter = Theme.Button("All groups  ▾", Theme.Text, Theme.Surface, 150, 23);
+        _groupFilter.Location = new Point(284, 70);
+        _groupFilter.TextAlign = ContentAlignment.MiddleLeft;
+        _groupFilter.Padding = new Padding(8, 0, 0, 0);
+        _groupFilter.AutoEllipsis = true;
+        _groupFilter.FlatAppearance.BorderSize = 1;
+        _groupFilter.FlatAppearance.BorderColor = Theme.Border;
+        _groupFilter.Click += (_, _) =>
+            _groupFilter.ContextMenuStrip?.Show(_groupFilter, new Point(0, _groupFilter.Height));
 
         header.Controls.Add(title);
         header.Controls.Add(subtitle);
@@ -151,7 +150,7 @@ public sealed class MainForm : Form
             FlowDirection = FlowDirection.TopDown,
             WrapContents = false,
             BackColor = Theme.Background,
-            Padding = new Padding(24, 6, 24, 18),
+            Padding = new Padding(24, 12, 24, 18),
         };
         _list.Resize += (_, _) => ResizeCards();
 
@@ -181,7 +180,7 @@ public sealed class MainForm : Form
         _footerStatus.AutoSize = false;
         _footerStatus.AutoEllipsis = true;
         _footerStatus.Height = 20;
-        _footerStatus.Location = new Point(26, 16);
+        _footerStatus.Location = new Point(24, 16);
 
         _dataButton = Theme.Button("Open data folder", Theme.Muted, Theme.Background, 118, 26);
         _dataButton.Font = Theme.Ui(8.5f);
@@ -235,7 +234,7 @@ public sealed class MainForm : Form
             "Choose a one-time attachment method, then launch the app\n" +
             "normally — your scripts load every time.",
             9f, Theme.Muted);
-        text.Location = new Point(30, 58);
+        text.Location = new Point(28, 58);
         _emptyText = text;
 
         var add = Theme.Button("+  Add your first app", Color.White, Theme.Accent, 170, 36, bold: true);
@@ -270,25 +269,49 @@ public sealed class MainForm : Form
     private void RefreshGroupFilter()
     {
         if (_groupFilter is null) return;
-        var selected = _groupFilter.SelectedItem as string ?? "All groups";
         var groups = _profiles
             .Select(profile => profile.Group?.Trim() ?? "")
             .Where(group => group.Length > 0)
             .Distinct(StringComparer.CurrentCultureIgnoreCase)
             .OrderBy(group => group, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
-        _groupFilter.BeginUpdate();
-        _groupFilter.Items.Clear();
-        _groupFilter.Items.Add("All groups");
-        foreach (var group in groups) _groupFilter.Items.Add(group);
-        _groupFilter.SelectedItem = _groupFilter.Items.Contains(selected) ? selected : "All groups";
-        _groupFilter.EndUpdate();
+        if (_group != "All groups" && !groups.Contains(_group, StringComparer.CurrentCultureIgnoreCase))
+            _group = "All groups";
+
+        var menu = DarkMenu.Create();
+        foreach (var group in new[] { "All groups" }.Concat(groups))
+        {
+            var choice = new ToolStripMenuItem(group)
+            {
+                ForeColor = Theme.Text,
+                BackColor = Theme.SurfaceRaised,
+                Checked = string.Equals(_group, group, StringComparison.CurrentCultureIgnoreCase),
+            };
+            var value = group;
+            choice.Click += (_, _) =>
+            {
+                _group = value;
+                foreach (ToolStripItem item in menu.Items)
+                {
+                    if (item is ToolStripMenuItem option)
+                        option.Checked = string.Equals(option.Text, value,
+                            StringComparison.CurrentCultureIgnoreCase);
+                }
+                _groupFilter.Text = value + "  ▾";
+                RebuildCards();
+            };
+            menu.Items.Add(choice);
+        }
+        var previous = _groupFilter.ContextMenuStrip;
+        _groupFilter.ContextMenuStrip = menu;
+        _groupFilter.Text = _group + "  ▾";
+        previous?.Dispose();
     }
 
     private List<Profile> VisibleProfiles()
     {
         var query = _search?.Text?.Trim() ?? "";
-        var group = _groupFilter?.SelectedItem as string ?? "All groups";
+        var group = _group;
         return _profiles.Where(profile =>
         {
             if (group != "All groups" && !string.Equals(profile.Group ?? "", group, StringComparison.CurrentCultureIgnoreCase))

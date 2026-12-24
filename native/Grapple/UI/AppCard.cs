@@ -103,7 +103,7 @@ public sealed class AppCard : Panel
             ColumnCount = 3,
             RowCount = 1,
             BackColor = Color.Transparent,
-            Padding = new Padding(16, 12, 14, 10),
+            Padding = new Padding(16, 12, 16, 10),
             Margin = new Padding(0),
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));
@@ -129,13 +129,13 @@ public sealed class AppCard : Panel
         _name.Height = 24;
 
         _path = Theme.Label(profile.Exe, 8.5f, Theme.Muted);
-        _path.Location = new Point(1, 28);
+        _path.Location = new Point(0, 28);
         _path.AutoSize = false;
         _path.AutoEllipsis = true;
         _path.Height = 17;
 
         _meta = Theme.Label("", 8.5f, Theme.Muted);
-        _meta.Location = new Point(1, 47);
+        _meta.Location = new Point(0, 47);
         _meta.AutoSize = false;
         _meta.Height = 17;
         _meta.Cursor = Cursors.Hand;
@@ -249,6 +249,7 @@ public sealed class AppCard : Panel
         var group = string.IsNullOrWhiteSpace(_profile.Group) ? "" : _profile.Group + "  ·  ";
         _meta.Text = $"{group}{method}  ·  {ScriptCount(_profile)}  ·  open scripts";
     }
+
     public void SetStatus(string text, Color color)
     {
         if (IsDisposed) return;
